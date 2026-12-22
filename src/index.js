@@ -15,18 +15,38 @@ export default {
         `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`,
         {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             chat_id: env.TELEGRAM_CHAT_ID,
-            text: "✅ Trading Automation connected successfully! Telegram alerts are working."
+            text: "✅ Trading Automation connected successfully!"
           })
         }
       );
 
-      const result = await response.json();
-      return Response.json(result);
+      return Response.json(await response.json());
+    }
+
+    if (url.pathname === "/btc-price") {
+      const response = await fetch(
+        "https://data-api.binance.vision/api/v3/ticker/price?symbol=BTCUSDT"
+      );
+
+      if (!response.ok) {
+        return Response.json({
+          status: "error",
+          message: "BTC data provider unavailable"
+        }, { status: 502 });
+      }
+
+      const data = await response.json();
+
+      return Response.json({
+        status: "success",
+        market: "BTCUSDT",
+        price: Number(data.price),
+        source: "Binance Spot",
+        updated_at: new Date().toISOString()
+      });
     }
 
     return Response.json({
