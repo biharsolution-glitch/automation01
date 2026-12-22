@@ -4,5 +4,11 @@
   "name": "automation01",
   "main": "src/index.js",
   "compatibility_date": "2026-12-22",
-  "keep_vars": true
+  "keep_vars": true,
+  "kv_namespaces": [
+    {
+      "binding": "TRADING_STORAGE",
+      "id": "b155b7a94dc64f5f94b9218b66d5081e"
+    }
+  ]
 }
