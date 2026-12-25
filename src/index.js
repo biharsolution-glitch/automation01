@@ -1442,7 +1442,7 @@ async function processPremiumMarket(env, symbol, quote) {
     status: "NEW_PAPER_SETUP",
     grade: analysis.grade,
     score: analysis.score,
-    direction: analysis.tradePlan.direction,
+    direction: analysis.direction,
     telegram: telegram.success ? "SENT" : "FAILED",
     telegramError: telegram.success ? undefined : telegram.error
   };
