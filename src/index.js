@@ -92,6 +92,8 @@ async function getQuote(symbol) {
   const data = await fetchJson(url.toString());
 
   const candidates = [
+    data?.[symbol],
+    data?.data?.[symbol],
     data?.quote,
     data?.data?.quote,
     data?.data?.[0],
@@ -102,7 +104,9 @@ async function getQuote(symbol) {
     ...(Array.isArray(data?.data) ? data.data : [])
   ].filter(Boolean);
 
-  const quote = candidates.find(item => item.symbol === symbol);
+  const quote = candidates.find(
+    item => item.symbol === symbol
+  );
 
   if (!quote) {
     throw new Error(`Quote not found: ${symbol}`);
