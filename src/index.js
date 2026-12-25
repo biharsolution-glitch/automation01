@@ -1,4 +1,110 @@
 
+// ============================================
+// PART 1/3
+// DATA PROVIDER + CANDLE ENGINE + INDICATORS
+// ============================================
+
+const BASE_URL = "https://biquote.io/api";
+
+const MARKETS = ["BTCUSD", "XAUUSD", "USTEC", "US30"];
+
+const TIMEFRAMES = ["1m", "2m", "3m", "5m", "10m", "15m"];
+
+const NATIVE_INTERVALS = ["1m", "5m", "15m"];
+
+const MAX_QUOTE_AGE_SECONDS = 30;
+const MAX_SPREAD_TO_ATR = 0.15;
+
+const HISTORY_TTL_SECONDS = 60 * 60 * 24 * 30;
+const DUPLICATE_TTL_SECONDS = 60 * 60 * 24;
+const ACTIVE_SETUP_TTL_SECONDS = 60 * 60 * 6;
+
+const MIN_CANDLES = 100;
+const MAX_PROVIDER_CANDLES = 500;
+const ANALYSIS_CANDLE_LIMIT = 200;
+
+const REQUEST_TIMEOUT_MS = 12000;
+
+// ============================================
+// BASIC HELPERS
+// ============================================
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
+function validNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function intervalMilliseconds(interval) {
+  const match = String(interval).match(/^(\d+)m$/);
+
+  if (!match) {
+    throw new Error(`Invalid timeframe: ${interval}`);
+  }
+
+  return Number(match[1]) * 60 * 1000;
+}
+
+function parseTimestamp(value) {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  if (typeof value === "number") {
+    return value < 1000000000000 ? value * 1000 : value;
+  }
+
+  const parsed = Date.parse(value);
+
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+async function fetchJson(url, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "Accept": "application/json"
+      },
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `BiQuote HTTP ${response.status}: ${response.statusText}`
+      );
+    }
+
+    return await response.json();
+
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error("BiQuote request timeout");
+    }
+
+    throw error;
+
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// ============================================
+// QUOTE ENGINE
+// ============================================
+
 function extractQuoteList(data) {
   if (!data || typeof data !== "object") {
     return [];
@@ -21,30 +127,14 @@ function extractQuoteList(data) {
       return data.data.quotes;
     }
 
-    if (data.data.quotes && typeof data.data.quotes === "object") {
-      return Object.values(data.data.quotes);
-    }
-
     return Object.values(data.data);
   }
 
-  if (data.quote && typeof data.quote === "object") {
+  if (data.quote) {
     return [data.quote];
   }
 
-  // BiQuote direct format: { BTCUSD: {...}, XAUUSD: {...} }
-  const directQuotes = Object.entries(data)
-    .filter(([key, value]) =>
-      MARKETS.includes(key.toUpperCase()) &&
-      value &&
-      typeof value === "object"
-    )
-    .map(([key, value]) => ({
-      ...value,
-      symbol: value.symbol || key
-    }));
-
-  return directQuotes;
+  return [];
 }
 
 function normalizeQuoteList(data) {
@@ -76,11 +166,7 @@ function normalizeQuoteList(data) {
       marketState: item.marketState || item.market_state || null,
       stale: item.stale === true
     };
-  }).filter((item) =>
-    item.symbol &&
-    item.bid !== null &&
-    item.ask !== null
-  );
+  }).filter((item) => item.symbol);
 }
 
 async function getQuotes() {
@@ -108,21 +194,530 @@ async function getQuote(symbol) {
   }
 
   const url = new URL(`${BASE_URL}/latest`);
-  url.searchParams.set("symbols", symbol);
+  url.searchParams.append("symbols", symbol);
 
   const data = await fetchJson(url.toString());
 
-  const normalizedList = normalizeQuoteList(data);
+  // BiQuote normally returns quotes indexed by symbol.
+  const directQuote =
+    data?.quotes?.[symbol] ??
+    data?.data?.quotes?.[symbol] ??
+    data?.quote ??
+    null;
 
-  const quote = normalizedList.find(
-    (item) => item.symbol === symbol
-  );
+  let rawQuote = directQuote;
 
-  if (!quote) {
+  if (!rawQuote) {
+    const list = normalizeQuoteList(data);
+    rawQuote = list.find((item) => item.symbol === symbol);
+  }
+
+  if (!rawQuote) {
     throw new Error(`Quote not found for ${symbol}`);
   }
 
-  return quote;
+  const normalized = rawQuote.timestamp !== undefined &&
+    rawQuote.bid !== undefined
+    ? rawQuote
+    : normalizeQuoteList({ quotes: [rawQuote] })[0];
+
+  if (!normalized) {
+    throw new Error(`Invalid quote data for ${symbol}`);
+  }
+
+  return {
+    ...normalized,
+    symbol
+  };
+}
+
+// ============================================
+// CANDLE NORMALIZATION
+// ============================================
+
+function extractRawBars(data) {
+  if (Array.isArray(data?.bars)) {
+    return data.bars;
+  }
+
+  if (Array.isArray(data?.data?.bars)) {
+    return data.data.bars;
+  }
+
+  if (Array.isArray(data?.data)) {
+    return data.data;
+  }
+
+  return [];
+}
+
+function normalizeCandle(bar) {
+  if (!bar || typeof bar !== "object") {
+    return null;
+  }
+
+  const open = validNumber(bar.open ?? bar.o);
+  const high = validNumber(bar.high ?? bar.h);
+  const low = validNumber(bar.low ?? bar.l);
+  const close = validNumber(bar.close ?? bar.c);
+
+  const openTime = parseTimestamp(
+    bar.openTime ??
+    bar.open_time ??
+    bar.time ??
+    bar.timestamp ??
+    bar.t
+  );
+
+  const closeTime = parseTimestamp(
+    bar.closeTime ??
+    bar.close_time ??
+    bar.endTime ??
+    bar.end_time
+  );
+
+  if (
+    open === null ||
+    high === null ||
+    low === null ||
+    close === null ||
+    openTime === null
+  ) {
+    return null;
+  }
+
+  if (
+    high < Math.max(open, close, low) ||
+    low > Math.min(open, close, high)
+  ) {
+    return null;
+  }
+
+  return {
+    openTime,
+    closeTime,
+    open,
+    high,
+    low,
+    close,
+    volume: validNumber(bar.volume ?? bar.v) ?? 0,
+    tickVolume: validNumber(
+      bar.tickVolume ?? bar.tick_volume
+    ) ?? 0,
+    isOpen: bar.isOpen === true || bar.is_open === true
+  };
+}
+
+// ============================================
+// RAW CANDLE FETCH
+// ============================================
+
+async function getRawCandles(symbol, interval, limit = ANALYSIS_CANDLE_LIMIT) {
+  if (!MARKETS.includes(symbol)) {
+    throw new Error(`Unsupported symbol: ${symbol}`);
+  }
+
+  if (!TIMEFRAMES.includes(interval)) {
+    throw new Error(`Unsupported timeframe: ${interval}`);
+  }
+
+  const safeLimit = Math.max(
+    MIN_CANDLES,
+    Math.min(MAX_PROVIDER_CANDLES, Number(limit) || ANALYSIS_CANDLE_LIMIT)
+  );
+
+  const url = new URL(`${BASE_URL}/${symbol}/ohlc`);
+
+  url.searchParams.set("interval", interval);
+  url.searchParams.set("limit", String(safeLimit));
+
+  const data = await fetchJson(url.toString());
+
+  const rawBars = extractRawBars(data);
+
+  const bars = rawBars
+    .map(normalizeCandle)
+    .filter(Boolean)
+    .sort((a, b) => a.openTime - b.openTime);
+
+  if (bars.length === 0) {
+    throw new Error(
+      `No valid candles returned for ${symbol} ${interval}`
+    );
+  }
+
+  return bars;
+}
+
+// ============================================
+// CANDLE AGGREGATION
+// ============================================
+
+function aggregateCandles(bars, minutes) {
+  const duration = minutes * 60 * 1000;
+
+  const sorted = bars
+    .filter((bar) => bar && bar.isOpen === false)
+    .slice()
+    .sort((a, b) => a.openTime - b.openTime);
+
+  if (sorted.length === 0) {
+    return [];
+  }
+
+  const buckets = new Map();
+
+  for (const bar of sorted) {
+    const bucketStart =
+      Math.floor(bar.openTime / duration) * duration;
+
+    if (!buckets.has(bucketStart)) {
+      buckets.set(bucketStart, []);
+    }
+
+    buckets.get(bucketStart).push(bar);
+  }
+
+  const result = [];
+
+  for (const [bucketStart, group] of buckets.entries()) {
+    group.sort((a, b) => a.openTime - b.openTime);
+
+    // A complete candle needs every 1-minute bar.
+    if (group.length !== minutes) {
+      continue;
+    }
+
+    let contiguous = true;
+
+    for (let i = 1; i < group.length; i++) {
+      if (
+        group[i].openTime - group[i - 1].openTime !== 60000
+      ) {
+        contiguous = false;
+        break;
+      }
+    }
+
+    if (!contiguous) {
+      continue;
+    }
+
+    const first = group[0];
+    const last = group[group.length - 1];
+
+    result.push({
+      openTime: bucketStart,
+      closeTime: bucketStart + duration,
+      open: first.open,
+      high: Math.max(...group.map((bar) => bar.high)),
+      low: Math.min(...group.map((bar) => bar.low)),
+      close: last.close,
+      volume: group.reduce(
+        (sum, bar) => sum + bar.volume,
+        0
+      ),
+      tickVolume: group.reduce(
+        (sum, bar) => sum + bar.tickVolume,
+        0
+      ),
+      isOpen: false
+    });
+  }
+
+  return result.sort((a, b) => a.openTime - b.openTime);
+}
+
+// ============================================
+// CANDLE REQUEST ENGINE
+// ============================================
+
+async function getCandles(
+  symbol,
+  timeframe,
+  limit = ANALYSIS_CANDLE_LIMIT
+) {
+  if (!MARKETS.includes(symbol)) {
+    throw new Error(`Unsupported symbol: ${symbol}`);
+  }
+
+  if (!TIMEFRAMES.includes(timeframe)) {
+    throw new Error(`Unsupported timeframe: ${timeframe}`);
+  }
+
+  const safeLimit = Math.max(
+    MIN_CANDLES,
+    Math.min(MAX_PROVIDER_CANDLES, Number(limit) || ANALYSIS_CANDLE_LIMIT)
+  );
+
+  if (NATIVE_INTERVALS.includes(timeframe)) {
+    return await getRawCandles(
+      symbol,
+      timeframe,
+      safeLimit
+    );
+  }
+
+  const minutes = Number(timeframe.replace("m", ""));
+
+  // Request as many 1-minute bars as the provider permits.
+  // Synthetic 10-minute history may be shorter than 100 candles.
+  const requiredOneMinuteBars = Math.min(
+    MAX_PROVIDER_CANDLES,
+    Math.max(200, safeLimit * minutes + minutes * 3)
+  );
+
+  const oneMinuteBars = await getRawCandles(
+    symbol,
+    "1m",
+    requiredOneMinuteBars
+  );
+
+  const aggregated = aggregateCandles(
+    oneMinuteBars,
+    minutes
+  );
+
+  if (aggregated.length === 0) {
+    throw new Error(
+      `Unable to build ${timeframe} candles for ${symbol}`
+    );
+  }
+
+  return aggregated.slice(-safeLimit);
+}
+
+// ============================================
+// CLOSED CANDLE FILTER
+// ============================================
+
+function prepareClosedCandles(bars, timeframe) {
+  const duration = intervalMilliseconds(timeframe);
+  const now = Date.now();
+
+  return bars
+    .filter((bar) => {
+      if (!bar || bar.isOpen === true) {
+        return false;
+      }
+
+      const endTime = bar.closeTime || bar.openTime + duration;
+
+      return endTime <= now;
+    })
+    .slice()
+    .sort((a, b) => a.openTime - b.openTime);
+}
+
+// ============================================
+// INDICATORS
+// ============================================
+
+function calculateEMA(values, period) {
+  if (!Array.isArray(values) || values.length < period) {
+    return null;
+  }
+
+  const multiplier = 2 / (period + 1);
+
+  let ema = values
+    .slice(0, period)
+    .reduce((sum, value) => sum + value, 0) / period;
+
+  for (let i = period; i < values.length; i++) {
+    ema = (values[i] - ema) * multiplier + ema;
+  }
+
+  return Number.isFinite(ema) ? ema : null;
+}
+
+function calculateRSI(values, period = 14) {
+  if (!Array.isArray(values) || values.length <= period) {
+    return null;
+  }
+
+  let gains = 0;
+  let losses = 0;
+
+  for (let i = 1; i <= period; i++) {
+    const change = values[i] - values[i - 1];
+
+    if (change > 0) {
+      gains += change;
+    } else {
+      losses += Math.abs(change);
+    }
+  }
+
+  let averageGain = gains / period;
+  let averageLoss = losses / period;
+
+  for (let i = period + 1; i < values.length; i++) {
+    const change = values[i] - values[i - 1];
+
+    const gain = Math.max(change, 0);
+    const loss = Math.max(-change, 0);
+
+    averageGain =
+      ((averageGain * (period - 1)) + gain) / period;
+
+    averageLoss =
+      ((averageLoss * (period - 1)) + loss) / period;
+  }
+
+  // Flat market: RSI is neutral.
+  if (averageGain === 0 && averageLoss === 0) {
+    return 50;
+  }
+
+  if (averageLoss === 0) {
+    return 100;
+  }
+
+  const rs = averageGain / averageLoss;
+
+  return 100 - (100 / (1 + rs));
+}
+
+function calculateATR(bars, period = 14) {
+  if (!Array.isArray(bars) || bars.length <= period) {
+    return null;
+  }
+
+  const trueRanges = [];
+
+  for (let i = 1; i < bars.length; i++) {
+    const current = bars[i];
+    const previous = bars[i - 1];
+
+    const range1 = current.high - current.low;
+    const range2 = Math.abs(current.high - previous.close);
+    const range3 = Math.abs(current.low - previous.close);
+
+    trueRanges.push(
+      Math.max(range1, range2, range3)
+    );
+  }
+
+  if (trueRanges.length < period) {
+    return null;
+  }
+
+  let atr = trueRanges
+    .slice(0, period)
+    .reduce((sum, value) => sum + value, 0) / period;
+
+  for (let i = period; i < trueRanges.length; i++) {
+    atr =
+      ((atr * (period - 1)) + trueRanges[i]) / period;
+  }
+
+  return Number.isFinite(atr) ? atr : null;
+}
+
+function calculateVWAP(bars, period = 50) {
+  if (!Array.isArray(bars) || bars.length === 0) {
+    return null;
+  }
+
+  const selected = bars.slice(-period);
+
+  let totalVolume = 0;
+  let totalValue = 0;
+
+  for (const bar of selected) {
+    const typicalPrice =
+      (bar.high + bar.low + bar.close) / 3;
+
+    const volume =
+      bar.volume > 0 ? bar.volume : bar.tickVolume;
+
+    if (volume > 0) {
+      totalValue += typicalPrice * volume;
+      totalVolume += volume;
+    }
+  }
+
+  if (totalVolume <= 0) {
+    return null;
+  }
+
+  return totalValue / totalVolume;
+}
+
+// ============================================
+// MARKET ANALYSIS
+// ============================================
+
+function analyzeFrame(bars) {
+  if (!Array.isArray(bars) || bars.length < MIN_CANDLES) {
+    return {
+      status: "insufficient_data",
+      candleCount: bars?.length || 0
+    };
+  }
+
+  const closes = bars.map((bar) => bar.close);
+
+  const ema20 = calculateEMA(closes, 20);
+  const ema50 = calculateEMA(closes, 50);
+  const rsi = calculateRSI(closes, 14);
+  const atr = calculateATR(bars, 14);
+  const vwap = calculateVWAP(bars, 50);
+
+  const latest = bars[bars.length - 1];
+  const previous = bars[bars.length - 2];
+
+  if (
+    ema20 === null ||
+    ema50 === null ||
+    rsi === null ||
+    atr === null
+  ) {
+    return {
+      status: "indicator_error",
+      candleCount: bars.length
+    };
+  }
+
+  let trend = "SIDEWAYS";
+
+  if (ema20 > ema50) {
+    trend = "BULLISH";
+  } else if (ema20 < ema50) {
+    trend = "BEARISH";
+  }
+
+  let candleDirection = "NEUTRAL";
+
+  if (latest.close > latest.open) {
+    candleDirection = "BUY";
+  } else if (latest.close < latest.open) {
+    candleDirection = "SELL";
+  }
+
+  return {
+    status: "success",
+    candleCount: bars.length,
+
+    ema20,
+    ema50,
+    rsi,
+    atr,
+    vwap,
+
+    trend,
+    candleDirection,
+
+    latestClose: latest.close,
+    latestOpen: latest.open,
+    latestHigh: latest.high,
+    latestLow: latest.low,
+
+    previousClose: previous.close,
+    candleTime: latest.openTime,
+    candleCloseTime: latest.closeTime
+  };
 }
 // ============================================
 // PART 2/3
