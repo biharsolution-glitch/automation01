@@ -1,4 +1,3 @@
-
 // ============================================
 // PART 1/3
 // DATA PROVIDER + CANDLE ENGINE + INDICATORS
@@ -127,14 +126,30 @@ function extractQuoteList(data) {
       return data.data.quotes;
     }
 
+    if (data.data.quotes && typeof data.data.quotes === "object") {
+      return Object.values(data.data.quotes);
+    }
+
     return Object.values(data.data);
   }
 
-  if (data.quote) {
+  if (data.quote && typeof data.quote === "object") {
     return [data.quote];
   }
 
-  return [];
+  // BiQuote direct format: { BTCUSD: {...}, XAUUSD: {...} }
+  const directQuotes = Object.entries(data)
+    .filter(([key, value]) =>
+      MARKETS.includes(key.toUpperCase()) &&
+      value &&
+      typeof value === "object"
+    )
+    .map(([key, value]) => ({
+      ...value,
+      symbol: value.symbol || key
+    }));
+
+  return directQuotes;
 }
 
 function normalizeQuoteList(data) {
@@ -166,7 +181,11 @@ function normalizeQuoteList(data) {
       marketState: item.marketState || item.market_state || null,
       stale: item.stale === true
     };
-  }).filter((item) => item.symbol);
+  }).filter((item) =>
+    item.symbol &&
+    item.bid !== null &&
+    item.ask !== null
+  );
 }
 
 async function getQuotes() {
@@ -194,41 +213,21 @@ async function getQuote(symbol) {
   }
 
   const url = new URL(`${BASE_URL}/latest`);
-  url.searchParams.append("symbols", symbol);
+  url.searchParams.set("symbols", symbol);
 
   const data = await fetchJson(url.toString());
 
-  // BiQuote normally returns quotes indexed by symbol.
-  const directQuote =
-    data?.quotes?.[symbol] ??
-    data?.data?.quotes?.[symbol] ??
-    data?.quote ??
-    null;
+  const normalizedList = normalizeQuoteList(data);
 
-  let rawQuote = directQuote;
+  const quote = normalizedList.find(
+    (item) => item.symbol === symbol
+  );
 
-  if (!rawQuote) {
-    const list = normalizeQuoteList(data);
-    rawQuote = list.find((item) => item.symbol === symbol);
-  }
-
-  if (!rawQuote) {
+  if (!quote) {
     throw new Error(`Quote not found for ${symbol}`);
   }
 
-  const normalized = rawQuote.timestamp !== undefined &&
-    rawQuote.bid !== undefined
-    ? rawQuote
-    : normalizeQuoteList({ quotes: [rawQuote] })[0];
-
-  if (!normalized) {
-    throw new Error(`Invalid quote data for ${symbol}`);
-  }
-
-  return {
-    ...normalized,
-    symbol
-  };
+  return quote;
 }
 
 // ============================================
