@@ -1,3 +1,4 @@
+
 const BASE_URL = "https://biquote.io/api";
 
 const MARKETS = ["BTCUSD", "XAUUSD", "USTEC", "US30"];
@@ -378,7 +379,6 @@ function analyzeMarket(bars) {
   return result;
 }
 
-// Check whether the current quote is usable for validation.
 function validateQuote(quote, atr) {
   if (!quote || !validNumber(quote.bid) || !validNumber(quote.ask)) {
     return {
@@ -442,7 +442,6 @@ function validateQuote(quote, atr) {
   };
 }
 
-// Check that the latest candle has actually closed and is recent.
 function validateCandle(candle, interval) {
   const openTime = new Date(candle.openTime).getTime();
 
@@ -508,8 +507,6 @@ async function saveValidatedSignal(env, record) {
     };
   }
 
-  // KV is eventually consistent; this is duplicate protection,
-  // not an atomic lock against simultaneous requests.
   await env.TRADING_STORAGE.put(
     duplicateKey,
     JSON.stringify({
@@ -644,7 +641,6 @@ async function validateMarket(env, symbol, interval, quotesOverride = null) {
   };
 
   if (finalSignal === "BUY" || finalSignal === "SELL") {
-    // Indicative entry uses the executable side of the quote.
     const entry = finalSignal === "BUY"
       ? quoteCheck.ask
       : quoteCheck.bid;
@@ -701,7 +697,7 @@ async function validateMarket(env, symbol, interval, quotesOverride = null) {
 const TELEGRAM_API = "https://api.telegram.org";
 const SCAN_STATUS_KEY = "scheduler:last";
 const SCAN_LOCK_KEY = "scheduler:lock";
-const SCAN_LOCK_SECONDS = 55;
+const SCAN_LOCK_SECONDS = 60;
 
 // Return only timeframes whose candle boundary has just arrived (UTC).
 function getDueTimeframes(date = new Date()) {
