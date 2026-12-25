@@ -1,4 +1,3 @@
-
 const BASE_URL = "https://biquote.io/api";
 
 const MARKETS = ["BTCUSD", "XAUUSD", "USTEC", "US30"];
@@ -576,9 +575,9 @@ async function readHistory(env, requestedLimit) {
   };
 }
 
-async function validateMarket(env, symbol, interval) {
+async function validateMarket(env, symbol, interval, quotesOverride = null) {
   const [quotes, bars] = await Promise.all([
-    getQuotes(),
+    quotesOverride ? Promise.resolve(quotesOverride) : getQuotes(),
     getCandles(symbol, interval, 100)
   ]);
 
@@ -641,7 +640,7 @@ async function validateMarket(env, symbol, interval) {
     candlesUsed: analysis.candlesUsed,
     received_at: new Date().toISOString(),
     trading: "Disabled",
-    automaticAlerts: "Disabled"
+    automaticAlerts: "Scheduled Cron scan only"
   };
 
   if (finalSignal === "BUY" || finalSignal === "SELL") {
@@ -699,6 +698,235 @@ async function validateMarket(env, symbol, interval) {
   return result;
 }
 
+const TELEGRAM_API = "https://api.telegram.org";
+const SCAN_STATUS_KEY = "scheduler:last";
+const SCAN_LOCK_KEY = "scheduler:lock";
+const SCAN_LOCK_SECONDS = 55;
+
+// Return only timeframes whose candle boundary has just arrived (UTC).
+function getDueTimeframes(date = new Date()) {
+  const minute = date.getUTCMinutes();
+  return TIMEFRAMES.filter(interval => {
+    const minutes = Number(interval.replace("m", ""));
+    return minute % minutes === 0;
+  });
+}
+
+function formatTelegramAlert(record) {
+  const plan = record.tradePlan || {};
+  const quote = record.quote || {};
+  const indicators = record.indicators || {};
+  const direction = record.signal === "BUY" ? "🟢 BUY" : "🔴 SELL";
+
+  return [
+    "🚨 TRADING AUTOMATION — NEW VALIDATED SIGNAL",
+    "",
+    `${direction} | ${record.symbol} | ${record.interval}`,
+    `Entry: ${Number(plan.entry).toFixed(5)}`,
+    `Stop Loss: ${Number(plan.stopLoss).toFixed(5)}`,
+    `Target 1 (RR 1:1.5): ${Number(plan.target1_RR_1_5).toFixed(5)}`,
+    `Target 2 (RR 1:2): ${Number(plan.target2_RR_2).toFixed(5)}`,
+    "",
+    `Bid / Ask: ${quote.bid} / ${quote.ask}`,
+    `Spread: ${quote.spread}`,
+    `RSI: ${Number(indicators.rsi).toFixed(2)}`,
+    `EMA 20 / 50: ${Number(indicators.ema20).toFixed(5)} / ${Number(indicators.ema50).toFixed(5)}`,
+    `ATR: ${Number(indicators.atr).toFixed(5)}`,
+    `Candle close: ${record.candle?.openTime || "N/A"}`,
+    "",
+    "Mode: PAPER MONITORING ONLY",
+    "No order was placed. Levels are indicative; execution/slippage may differ.",
+    "Validate manually before considering any trade."
+  ].join("\n");
+}
+
+async function sendTelegramAlert(env, record) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    return {
+      sent: false,
+      reason: "Telegram bot token or chat ID is missing."
+    };
+  }
+
+  const response = await fetch(
+    `${TELEGRAM_API}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: env.TELEGRAM_CHAT_ID,
+        text: formatTelegramAlert(record),
+        disable_web_page_preview: true
+      })
+    }
+  );
+
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    result = null;
+  }
+
+  if (!response.ok || !result?.ok) {
+    return {
+      sent: false,
+      reason: result?.description || `Telegram HTTP ${response.status}`
+    };
+  }
+
+  return {
+    sent: true,
+    messageId: result.result?.message_id ?? null
+  };
+}
+
+async function writeScanStatus(env, status) {
+  if (!env.TRADING_STORAGE) return;
+  await env.TRADING_STORAGE.put(
+    SCAN_STATUS_KEY,
+    JSON.stringify(status),
+    { expirationTtl: 7 * 24 * 60 * 60 }
+  );
+}
+
+async function runScheduledScan(env, scheduledTime = Date.now()) {
+  const startedAt = new Date(scheduledTime);
+  const status = {
+    status: "running",
+    startedAt: startedAt.toISOString(),
+    timezone: "UTC",
+    dueTimeframes: getDueTimeframes(startedAt),
+    checked: 0,
+    signals: 0,
+    alertsSent: 0,
+    duplicates: 0,
+    rejected: 0,
+    errors: []
+  };
+
+  if (!env.TRADING_STORAGE) {
+    status.status = "error";
+    status.errors.push("TRADING_STORAGE KV binding is missing.");
+    return status;
+  }
+
+  // KV locks are best-effort only because Cloudflare KV is eventually consistent.
+  const existingLock = await env.TRADING_STORAGE.get(SCAN_LOCK_KEY);
+  if (existingLock) {
+    status.status = "skipped";
+    status.reason = "A recent scheduled scan appears to be running.";
+    return status;
+  }
+
+  await env.TRADING_STORAGE.put(
+    SCAN_LOCK_KEY,
+    startedAt.toISOString(),
+    { expirationTtl: SCAN_LOCK_SECONDS }
+  );
+
+  try {
+    const quotes = await getQuotes();
+
+    for (const interval of status.dueTimeframes) {
+      for (const symbol of MARKETS) {
+        status.checked += 1;
+
+        try {
+          const result = await validateMarket(env, symbol, interval, quotes);
+
+          if (result.status !== "success") {
+            status.rejected += 1;
+            status.errors.push({
+              symbol,
+              interval,
+              reason: result.analysis?.message || "Insufficient market data."
+            });
+            continue;
+          }
+
+          if (result.signal !== "BUY" && result.signal !== "SELL") {
+            status.rejected += 1;
+            continue;
+          }
+
+          if (!result.validation?.passed) {
+            status.rejected += 1;
+            continue;
+          }
+
+          if (result.storage?.duplicate) {
+            status.duplicates += 1;
+            continue;
+          }
+
+          if (!result.storage?.saved) {
+            status.rejected += 1;
+            status.errors.push({
+              symbol,
+              interval,
+              reason: result.storage?.reason || "Signal could not be saved; alert suppressed."
+            });
+            continue;
+          }
+
+          status.signals += 1;
+
+          const record = {
+            symbol,
+            interval,
+            signal: result.signal,
+            reason: result.reason,
+            candle: result.candle,
+            indicators: result.indicators,
+            quote: {
+              bid: result.validation.quote.bid,
+              ask: result.validation.quote.ask,
+              spread: result.validation.quote.spread,
+              quoteAgeSeconds: result.validation.quote.quoteAgeSeconds
+            },
+            tradePlan: result.tradePlan,
+            recordedAt: result.received_at,
+            mode: "Paper monitoring only"
+          };
+
+          const alert = await sendTelegramAlert(env, record);
+
+          if (alert.sent) {
+            status.alertsSent += 1;
+          } else {
+            status.errors.push({
+              symbol,
+              interval,
+              reason: `Signal saved but Telegram alert failed: ${alert.reason}`
+            });
+          }
+        } catch (error) {
+          status.rejected += 1;
+          status.errors.push({
+            symbol,
+            interval,
+            reason: error?.message || String(error)
+          });
+        }
+      }
+    }
+
+    status.status = status.errors.length > 0 ? "completed_with_warnings" : "completed";
+    status.finishedAt = new Date().toISOString();
+    await writeScanStatus(env, status);
+    return status;
+  } catch (error) {
+    status.status = "error";
+    status.finishedAt = new Date().toISOString();
+    status.errors.push(error?.message || String(error));
+    await writeScanStatus(env, status);
+    return status;
+  } finally {
+    await env.TRADING_STORAGE.delete(SCAN_LOCK_KEY).catch(() => {});
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -732,7 +960,7 @@ export default {
           kvConfigured: Boolean(env.TRADING_STORAGE),
           mode: "Market monitoring only",
           trading: "Disabled",
-          automaticAlerts: "Disabled"
+          automaticAlerts: "Scheduled Cron scan only"
         });
       }
 
@@ -866,6 +1094,26 @@ export default {
         return json(result);
       }
 
+      if (path === "/scan-status") {
+        if (!env.TRADING_STORAGE) {
+          return json({
+            status: "error",
+            message: "TRADING_STORAGE KV binding is missing."
+          }, 500);
+        }
+
+        const lastScan = await env.TRADING_STORAGE.get(SCAN_STATUS_KEY);
+        return json({
+          status: "success",
+          scheduler: "Cloudflare Cron",
+          expectedFrequency: "Every minute",
+          timezone: "UTC",
+          lastScan: lastScan ? JSON.parse(lastScan) : null,
+          trading: "Disabled",
+          mode: "Paper monitoring only"
+        });
+      }
+
       if (path === "/history") {
         const requestedLimit = Number(
           url.searchParams.get("limit") || 20
@@ -942,6 +1190,7 @@ export default {
           "/analysis?symbol=XAUUSD&interval=5m",
           "/validate?symbol=XAUUSD&interval=5m",
           "/history?limit=20",
+          "/scan-status",
           "/test-telegram"
         ]
       }, 404);
@@ -953,6 +1202,15 @@ export default {
         details: error.message,
         time: new Date().toISOString()
       }, 502);
+    }
+  },
+
+  async scheduled(controller, env, ctx) {
+    const task = runScheduledScan(env, controller?.scheduledTime || Date.now());
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(task);
+    } else {
+      await task;
     }
   }
 };
