@@ -449,7 +449,10 @@ async function getCandles(
     Math.min(MAX_PROVIDER_CANDLES, Number(limit) || ANALYSIS_CANDLE_LIMIT)
   );
 
-  if (NATIVE_INTERVALS.includes(timeframe)) {
+  if (
+    NATIVE_INTERVALS.includes(timeframe) &&
+    timeframe !== "3m"
+  ) {
     return await getRawCandles(
       symbol,
       timeframe,
