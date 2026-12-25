@@ -1,4 +1,3 @@
-
 const BASE_URL = "https://biquote.io/api";
 
 const MARKETS = ["BTCUSD", "XAUUSD", "USTEC", "US30"];
@@ -958,22 +957,33 @@ async function createPaperSetup(kv, analysis) {
 async function closePaperSetup(kv, setup, reason, exitPrice) {
   const closedAt = Date.now();
 
+  const validExitPrice =
+    typeof exitPrice === "number" &&
+    Number.isFinite(exitPrice)
+      ? exitPrice
+      : null;
+
   const updated = {
     ...setup,
     status: "CLOSED",
     closeReason: reason,
-    exitPrice,
+    exitPrice: validExitPrice,
     closedAt: new Date(closedAt).toISOString()
   };
 
-  const pnlDistance = setup.direction === "BUY"
-    ? exitPrice - setup.entry
-    : setup.entry - exitPrice;
+  if (validExitPrice !== null) {
+    const pnlDistance = setup.direction === "BUY"
+      ? validExitPrice - setup.entry
+      : setup.entry - validExitPrice;
 
-  updated.resultDistance = pnlDistance;
-  updated.resultR = setup.riskDistance > 0
-    ? pnlDistance / setup.riskDistance
-    : null;
+    updated.resultDistance = pnlDistance;
+    updated.resultR = setup.riskDistance > 0
+      ? pnlDistance / setup.riskDistance
+      : null;
+  } else {
+    updated.resultDistance = null;
+    updated.resultR = null;
+  }
 
   await addPaperHistory(kv, {
     event: "CLOSED",
@@ -1013,6 +1023,31 @@ async function checkPaperSetup(kv, setup, quote) {
     };
   }
 
+  // Expiry is checked before quote freshness.
+  if (Date.now() >= setup.expiresAt) {
+    const freshness = validateQuoteFreshness(quote);
+
+    const expiryPrice = freshness.valid
+      ? (setup.direction === "BUY"
+          ? freshness.bid
+          : freshness.ask)
+      : null;
+
+    const closed = await closePaperSetup(
+      kv,
+      setup,
+      "EXPIRED",
+      expiryPrice
+    );
+
+    return {
+      status: "CLOSED",
+      reason: "EXPIRED",
+      exitPriceAvailable: expiryPrice !== null,
+      setup: closed
+    };
+  }
+
   const freshness = validateQuoteFreshness(quote);
 
   if (!freshness.valid) {
@@ -1039,8 +1074,7 @@ async function checkPaperSetup(kv, setup, quote) {
     ? currentPrice >= setup.takeProfit2
     : currentPrice <= setup.takeProfit2;
 
-  // Conservative priority: if price crosses SL and target
-  // between two observations, record SL first.
+  // Conservative priority: SL first if price crosses multiple levels.
   if (stopHit) {
     const closed = await closePaperSetup(
       kv,
@@ -1059,7 +1093,6 @@ async function checkPaperSetup(kv, setup, quote) {
   let currentSetup = setup;
   let tp1Recorded = false;
 
-  // Record TP1 even if one quote jumps directly to TP2.
   if (!currentSetup.tp1Hit && (tp1HitNow || tp2Hit)) {
     currentSetup = await recordTP1(kv, currentSetup);
     tp1Recorded = true;
@@ -1085,21 +1118,6 @@ async function checkPaperSetup(kv, setup, quote) {
     return {
       status: "TP1_HIT",
       setup: currentSetup
-    };
-  }
-
-  if (Date.now() >= setup.expiresAt) {
-    const closed = await closePaperSetup(
-      kv,
-      currentSetup,
-      "EXPIRED",
-      currentPrice
-    );
-
-    return {
-      status: "CLOSED",
-      reason: "EXPIRED",
-      setup: closed
     };
   }
 
@@ -1249,27 +1267,27 @@ async function sendTelegram(env, message) {
 }
 
 function formatPremiumAlert(analysis, setup) {
-  const p = setup.tradePlan;
+  const direction = setup.direction;
 
   return [
-    "🚨 PREMIUM GOLD-QUALITY SETUP",
+    "🚨 PREMIUM A-GRADE SETUP",
     "",
-    "🟢/🔴 " + p.direction,
+    (direction === "BUY" ? "🟢 BUY" : "🔴 SELL"),
     "📊 Market: " + setup.symbol,
     "⏱ Timeframe: 3m",
-    "⭐ Grade: " + analysis.grade,
-    "🎯 Score: " + analysis.score + "/100",
+    "⭐ Grade: " + setup.grade,
+    "🎯 Score: " + setup.score + "/100",
     "",
-    "Entry: " + p.entry,
-    "Stop Loss: " + p.stopLoss,
-    "Target 1: " + p.target1,
-    "Target 2: " + p.target2,
+    "Entry: " + setup.entry,
+    "Stop Loss: " + setup.stopLoss,
+    "Target 1: " + setup.takeProfit1,
+    "Target 2: " + setup.takeProfit2,
     "",
-    "Risk: " + p.riskDistance,
+    "Risk Distance: " + setup.riskDistance,
     "Risk/Reward: 1:1.5 and 1:2",
     "",
     "📌 Mode: PAPER MONITORING ONLY",
-    "⚠️ Signal is not a guaranteed trade.",
+    "⚠️ Signal is not guaranteed.",
     "Confirm price and risk before any manual trade."
   ].join("\n");
 }
