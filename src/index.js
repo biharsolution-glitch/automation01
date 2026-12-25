@@ -462,12 +462,9 @@ async function getCandles(
 
   const minutes = Number(timeframe.replace("m", ""));
 
-  // Request as many 1-minute bars as the provider permits.
-  // Synthetic 10-minute history may be shorter than 100 candles.
-  const requiredOneMinuteBars = Math.min(
-    MAX_PROVIDER_CANDLES,
-    Math.max(200, safeLimit * minutes + minutes * 3)
-  );
+  // Always request max 1m bars allowed by provider so 3m/2m/10m
+  // aggregation always gets 100+ fully closed candles whenever available.
+  const requiredOneMinuteBars = MAX_PROVIDER_CANDLES;
 
   const oneMinuteBars = await getRawCandles(
     symbol,
@@ -567,7 +564,6 @@ function calculateRSI(values, period = 14) {
       ((averageLoss * (period - 1)) + loss) / period;
   }
 
-  // Flat market: RSI is neutral.
   if (averageGain === 0 && averageLoss === 0) {
     return 50;
   }
@@ -655,7 +651,8 @@ function analyzeFrame(bars) {
   if (!Array.isArray(bars) || bars.length < MIN_CANDLES) {
     return {
       status: "insufficient_data",
-      candleCount: bars?.length || 0
+      candleCount: bars?.length || 0,
+      requiredCandles: MIN_CANDLES
     };
   }
 
@@ -721,6 +718,7 @@ function analyzeFrame(bars) {
     candleCloseTime: latest.closeTime
   };
 }
+
 // ============================================
 // PART 2/3
 // PREMIUM SIGNAL ENGINE + PAPER TRADING
@@ -1194,6 +1192,8 @@ async function analyzePremiumMarket(symbol, quote) {
           status: "NO_TRADE",
           symbol,
           reason: `${timeframe}_ANALYSIS_FAILED`,
+          details: analyses[timeframe].status,
+          candleCount: analyses[timeframe].candleCount,
           analysis: analyses
         };
       }
@@ -1737,22 +1737,17 @@ function formatPremiumAlert(setup) {
     setup.direction === "BUY" ? "🟢" : "🔴";
 
   return [
-    "🚨 <b>PREMIUM A+ TRADING SIGNAL</b>",
+    "<b>TRADING AUTOMATION</b>   |   <code>A+ SIGNAL</code>",
+    `${directionEmoji} <b>${setup.direction} — ${setup.symbol}</b>`,
     "",
-    `${directionEmoji} <b>${setup.direction}</b> — ${setup.symbol}`,
-    "⭐ Grade: <b>A+</b>",
-    `📊 Score: <b>${setup.score}/100</b>`,
-    "",
-    `🎯 Entry: <code>${setup.entry}</code>`,
-    `🛑 Stop Loss: <code>${setup.stopLoss}</code>`,
-    `🥇 Target 1: <code>${setup.target1}</code>`,
-    `🥈 Target 2: <code>${setup.target2}</code>`,
-    "",
-    `📐 Risk distance: ${setup.riskDistance}`,
-    "⚖️ Risk/Reward: 1:1.5 and 1:2",
+    `Entry:        <code>${setup.entry}</code>`,
+    `Stop Loss:    <code>${setup.stopLoss}</code>`,
+    `Target 1:     <code>${setup.target1}</code>`,
+    `Target 2:     <code>${setup.target2}</code>`,
+    `Risk/Reward:  <b>1:2</b> (TP1: 1:1.5)`,
+    `Score:        <b>${setup.score}/100</b>`,
     "",
     "🧪 Mode: PAPER MONITORING ONLY",
-    "⚠️ Signal is not a guarantee of profit.",
     `🕒 ${setup.createdAt}`
   ].join("\n");
 }
@@ -1886,7 +1881,6 @@ async function flushTelegramQueue(env) {
             continue;
           }
 
-          // Exponential retry delay, capped at 30 minutes.
           const delayMs = Math.min(
             30 * 60 * 1000,
             30000 * Math.pow(2, item.attempts - 1)
@@ -2252,8 +2246,6 @@ async function runLockedPremiumScan(env) {
       }
     );
 
-    // KV locks are best-effort, not atomic.
-    // A rare overlapping scan is still possible.
     return await runPremiumScan(env);
 
   } finally {
