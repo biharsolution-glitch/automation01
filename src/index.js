@@ -5,6 +5,11 @@ const MARKETS = ["BTCUSD", "XAUUSD", "USTEC", "US30"];
 const TIMEFRAMES = ["1m", "2m", "3m", "5m", "10m", "15m"];
 const NATIVE_INTERVALS = ["1m", "5m", "15m"];
 
+const MAX_QUOTE_AGE_SECONDS = 15;
+const MAX_SPREAD_TO_ATR = 0.15;
+const HISTORY_TTL_SECONDS = 30 * 24 * 60 * 60;
+const DUPLICATE_TTL_SECONDS = 24 * 60 * 60;
+
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data, null, 2), {
     status,
@@ -14,6 +19,14 @@ const json = (data, status = 200) =>
       "Cache-Control": "no-store"
     }
   });
+
+function validNumber(value) {
+  return Number.isFinite(Number(value));
+}
+
+function intervalMilliseconds(interval) {
+  return Number(interval.replace("m", "")) * 60 * 1000;
+}
 
 async function getQuotes() {
   const url = new URL(`${BASE_URL}/latest`);
@@ -95,15 +108,15 @@ function aggregateCandles(bars, minutes) {
 
     result.push({
       openTime: new Date(bucket).toISOString(),
-      open: group[0].open,
-      high: Math.max(...group.map(bar => bar.high)),
-      low: Math.min(...group.map(bar => bar.low)),
-      close: group[group.length - 1].close,
+      open: Number(group[0].open),
+      high: Math.max(...group.map(bar => Number(bar.high))),
+      low: Math.min(...group.map(bar => Number(bar.low))),
+      close: Number(group[group.length - 1].close),
       volume: group.reduce(
-        (sum, bar) => sum + (bar.volume || 0), 0
+        (sum, bar) => sum + Number(bar.volume || 0), 0
       ),
       tickVolume: group.reduce(
-        (sum, bar) => sum + (bar.tickVolume || 0), 0
+        (sum, bar) => sum + Number(bar.tickVolume || 0), 0
       ),
       isOpen: false
     });
@@ -135,7 +148,6 @@ async function getCandles(symbol, interval, limit) {
     .slice(0, limit);
 }
 
-// EMA calculation
 function calculateEMA(values, period) {
   if (values.length < period) return null;
 
@@ -152,7 +164,6 @@ function calculateEMA(values, period) {
   return ema;
 }
 
-// RSI using Wilder smoothing
 function calculateRSI(values, period = 14) {
   if (values.length <= period) return null;
 
@@ -184,7 +195,6 @@ function calculateRSI(values, period = 14) {
   return 100 - (100 / (1 + rs));
 }
 
-// ATR using Wilder smoothing
 function calculateATR(bars, period = 14) {
   if (bars.length <= period) return null;
 
@@ -214,7 +224,6 @@ function calculateATR(bars, period = 14) {
   return atr;
 }
 
-// Tick-volume-weighted VWAP proxy
 function calculateVWAP(bars, period = 50) {
   const recent = bars.slice(-period);
 
@@ -241,11 +250,19 @@ function analyzeMarket(bars) {
   const closed = bars
     .filter(bar =>
       bar.isOpen === false &&
-      Number.isFinite(Number(bar.close)) &&
-      Number.isFinite(Number(bar.high)) &&
-      Number.isFinite(Number(bar.low)) &&
-      Number.isFinite(Number(bar.open))
+      validNumber(bar.close) &&
+      validNumber(bar.high) &&
+      validNumber(bar.low) &&
+      validNumber(bar.open) &&
+      Number.isFinite(new Date(bar.openTime).getTime())
     )
+    .map(bar => ({
+      ...bar,
+      open: Number(bar.open),
+      high: Number(bar.high),
+      low: Number(bar.low),
+      close: Number(bar.close)
+    }))
     .sort((a, b) =>
       new Date(a.openTime).getTime() -
       new Date(b.openTime).getTime()
@@ -259,7 +276,7 @@ function analyzeMarket(bars) {
     };
   }
 
-  const closes = closed.map(bar => Number(bar.close));
+  const closes = closed.map(bar => bar.close);
 
   const ema20 = calculateEMA(closes, 20);
   const ema50 = calculateEMA(closes, 50);
@@ -270,7 +287,7 @@ function analyzeMarket(bars) {
   const last = closed[closed.length - 1];
   const previous = closed[closed.length - 2];
 
-  const entry = Number(last.close);
+  const entry = last.close;
 
   if (
     ema20 === null || ema50 === null ||
@@ -342,29 +359,342 @@ function analyzeMarket(bars) {
   if (signal === "NO TRADE") return result;
 
   const stopDistance = atr * 1.5;
-  const risk = stopDistance;
-
-  const stopLoss = signal === "BUY"
-    ? entry - stopDistance
-    : entry + stopDistance;
-
-  const target15 = signal === "BUY"
-    ? entry + risk * 1.5
-    : entry - risk * 1.5;
-
-  const target2 = signal === "BUY"
-    ? entry + risk * 2
-    : entry - risk * 2;
 
   result.tradePlan = {
     entry,
-    stopLoss,
-    target1_RR_1_5: target15,
-    target2_RR_2: target2,
-    riskDistance: risk,
+    stopLoss: signal === "BUY"
+      ? entry - stopDistance
+      : entry + stopDistance,
+    target1_RR_1_5: signal === "BUY"
+      ? entry + stopDistance * 1.5
+      : entry - stopDistance * 1.5,
+    target2_RR_2: signal === "BUY"
+      ? entry + stopDistance * 2
+      : entry - stopDistance * 2,
+    riskDistance: stopDistance,
     stopMethod: "ATR x 1.5",
-    note: "Indicative analysis levels, not guaranteed execution prices."
+    note: "Indicative candle-close levels, not guaranteed execution prices."
   };
+
+  return result;
+}
+
+// Check whether the current quote is usable for validation.
+function validateQuote(quote, atr) {
+  if (!quote || !validNumber(quote.bid) || !validNumber(quote.ask)) {
+    return {
+      passed: false,
+      reason: "Bid/Ask quote missing or invalid."
+    };
+  }
+
+  const bid = Number(quote.bid);
+  const ask = Number(quote.ask);
+
+  if (bid <= 0 || ask <= 0 || ask < bid) {
+    return {
+      passed: false,
+      reason: "Invalid Bid/Ask values."
+    };
+  }
+
+  if (quote.stale === true) {
+    return {
+      passed: false,
+      reason: "Provider marked the quote as stale."
+    };
+  }
+
+  const quoteAge = Number(quote.quoteAgeSeconds);
+
+  if (
+    !Number.isFinite(quoteAge) ||
+    quoteAge < 0 ||
+    quoteAge > MAX_QUOTE_AGE_SECONDS
+  ) {
+    return {
+      passed: false,
+      reason: `Quote age is missing or exceeds ${MAX_QUOTE_AGE_SECONDS} seconds.`
+    };
+  }
+
+  const spread = ask - bid;
+  const spreadToATR = spread / atr;
+
+  if (spreadToATR > MAX_SPREAD_TO_ATR) {
+    return {
+      passed: false,
+      reason: "Spread is too large compared with ATR.",
+      bid,
+      ask,
+      spread,
+      quoteAgeSeconds: quoteAge,
+      spreadToATR
+    };
+  }
+
+  return {
+    passed: true,
+    bid,
+    ask,
+    spread,
+    quoteAgeSeconds: quoteAge,
+    spreadToATR
+  };
+}
+
+// Check that the latest candle has actually closed and is recent.
+function validateCandle(candle, interval) {
+  const openTime = new Date(candle.openTime).getTime();
+
+  if (!Number.isFinite(openTime)) {
+    return {
+      passed: false,
+      reason: "Candle timestamp is invalid."
+    };
+  }
+
+  if (candle.isOpen !== false) {
+    return {
+      passed: false,
+      reason: "Latest candle is not confirmed closed."
+    };
+  }
+
+  const duration = intervalMilliseconds(interval);
+  const closeTime = openTime + duration;
+  const ageSeconds = (Date.now() - closeTime) / 1000;
+
+  if (ageSeconds < 0) {
+    return {
+      passed: false,
+      reason: "Candle close time is in the future."
+    };
+  }
+
+  if (ageSeconds > (duration / 1000) * 3) {
+    return {
+      passed: false,
+      reason: "Latest closed candle is too old."
+    };
+  }
+
+  return {
+    passed: true,
+    candleCloseTime: new Date(closeTime).toISOString(),
+    candleAgeSeconds: ageSeconds
+  };
+}
+
+async function saveValidatedSignal(env, record) {
+  if (!env.TRADING_STORAGE) {
+    return {
+      saved: false,
+      duplicate: false,
+      reason: "KV binding TRADING_STORAGE is missing."
+    };
+  }
+
+  const candlePart = encodeURIComponent(record.candle.openTime);
+  const duplicateKey =
+    `signal:${record.symbol}:${record.interval}:${candlePart}:${record.signal}`;
+
+  const existing = await env.TRADING_STORAGE.get(duplicateKey);
+
+  if (existing) {
+    return {
+      saved: false,
+      duplicate: true,
+      reason: "This signal was already recorded for this candle."
+    };
+  }
+
+  // KV is eventually consistent; this is duplicate protection,
+  // not an atomic lock against simultaneous requests.
+  await env.TRADING_STORAGE.put(
+    duplicateKey,
+    JSON.stringify({
+      symbol: record.symbol,
+      interval: record.interval,
+      signal: record.signal,
+      candleOpenTime: record.candle.openTime
+    }),
+    { expirationTtl: DUPLICATE_TTL_SECONDS }
+  );
+
+  const historyKey =
+    `history:${String(Date.now()).padStart(13, "0")}:${crypto.randomUUID()}`;
+
+  await env.TRADING_STORAGE.put(
+    historyKey,
+    JSON.stringify(record),
+    { expirationTtl: HISTORY_TTL_SECONDS }
+  );
+
+  return {
+    saved: true,
+    duplicate: false,
+    historyKey
+  };
+}
+
+async function readHistory(env, requestedLimit) {
+  if (!env.TRADING_STORAGE) {
+    throw new Error("KV binding TRADING_STORAGE is missing.");
+  }
+
+  const limit = Math.max(1, Math.min(requestedLimit, 100));
+
+  const listing = await env.TRADING_STORAGE.list({
+    prefix: "history:",
+    limit
+  });
+
+  const records = await Promise.all(
+    listing.keys.map(async item => {
+      const value = await env.TRADING_STORAGE.get(item.name);
+
+      if (!value) return null;
+
+      try {
+        return JSON.parse(value);
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  return {
+    count: records.filter(Boolean).length,
+    records: records
+      .filter(Boolean)
+      .sort((a, b) =>
+        new Date(b.recordedAt).getTime() -
+        new Date(a.recordedAt).getTime()
+      ),
+    listMayBeIncomplete: listing.list_complete === false
+  };
+}
+
+async function validateMarket(env, symbol, interval) {
+  const [quotes, bars] = await Promise.all([
+    getQuotes(),
+    getCandles(symbol, interval, 100)
+  ]);
+
+  const analysis = analyzeMarket(bars);
+
+  if (analysis.status !== "success") {
+    return {
+      status: "insufficient_data",
+      symbol,
+      interval,
+      analysis
+    };
+  }
+
+  const quote = quotes[symbol] || null;
+
+  const quoteCheck = validateQuote(
+    quote,
+    analysis.indicators.atr
+  );
+
+  const candleCheck = validateCandle(
+    analysis.candle,
+    interval
+  );
+
+  const checksPassed =
+    quoteCheck.passed && candleCheck.passed;
+
+  let finalSignal = analysis.signal;
+  let reason = analysis.reason;
+
+  if (!quoteCheck.passed) {
+    finalSignal = "NO TRADE";
+    reason = quoteCheck.reason;
+  } else if (!candleCheck.passed) {
+    finalSignal = "NO TRADE";
+    reason = candleCheck.reason;
+  }
+
+  const result = {
+    status: "success",
+    symbol,
+    interval,
+    provider: "BiQuote",
+    signal: finalSignal,
+    originalAnalysisSignal: analysis.signal,
+    reason,
+    validation: {
+      passed: checksPassed,
+      quote: quoteCheck,
+      candle: candleCheck,
+      rules: {
+        maxQuoteAgeSeconds: MAX_QUOTE_AGE_SECONDS,
+        maxSpreadToATR: MAX_SPREAD_TO_ATR
+      }
+    },
+    indicators: analysis.indicators,
+    candle: analysis.candle,
+    candlesUsed: analysis.candlesUsed,
+    received_at: new Date().toISOString(),
+    trading: "Disabled",
+    automaticAlerts: "Disabled"
+  };
+
+  if (finalSignal === "BUY" || finalSignal === "SELL") {
+    // Indicative entry uses the executable side of the quote.
+    const entry = finalSignal === "BUY"
+      ? quoteCheck.ask
+      : quoteCheck.bid;
+
+    const stopDistance = analysis.indicators.atr * 1.5;
+
+    const stopLoss = finalSignal === "BUY"
+      ? entry - stopDistance
+      : entry + stopDistance;
+
+    const target1 = finalSignal === "BUY"
+      ? entry + stopDistance * 1.5
+      : entry - stopDistance * 1.5;
+
+    const target2 = finalSignal === "BUY"
+      ? entry + stopDistance * 2
+      : entry - stopDistance * 2;
+
+    result.tradePlan = {
+      entry,
+      stopLoss,
+      target1_RR_1_5: target1,
+      target2_RR_2: target2,
+      riskDistance: stopDistance,
+      entrySide: finalSignal === "BUY" ? "Ask" : "Bid",
+      stopMethod: "ATR x 1.5",
+      note: "Indicative quote-based levels; slippage and execution may differ."
+    };
+
+    const record = {
+      symbol,
+      interval,
+      signal: finalSignal,
+      reason,
+      candle: analysis.candle,
+      indicators: analysis.indicators,
+      quote: {
+        bid: quoteCheck.bid,
+        ask: quoteCheck.ask,
+        spread: quoteCheck.spread,
+        quoteAgeSeconds: quoteCheck.quoteAgeSeconds
+      },
+      tradePlan: result.tradePlan,
+      recordedAt: new Date().toISOString(),
+      mode: "Paper monitoring only"
+    };
+
+    result.storage = await saveValidatedSignal(env, record);
+  }
 
   return result;
 }
@@ -384,6 +714,13 @@ export default {
       });
     }
 
+    if (request.method !== "GET") {
+      return json({
+        status: "error",
+        message: "Only GET requests are supported."
+      }, 405);
+    }
+
     try {
       if (path === "/" || path === "/health") {
         return json({
@@ -392,17 +729,52 @@ export default {
           provider: "BiQuote",
           markets: MARKETS,
           timeframes: TIMEFRAMES,
+          kvConfigured: Boolean(env.TRADING_STORAGE),
           mode: "Market monitoring only",
-          trading: "Disabled"
+          trading: "Disabled",
+          automaticAlerts: "Disabled"
+        });
+      }
+
+      if (path === "/kv-test") {
+        if (!env.TRADING_STORAGE) {
+          return json({
+            status: "error",
+            message: "TRADING_STORAGE KV binding is missing."
+          }, 500);
+        }
+
+        const testKey = `kv-test:${crypto.randomUUID()}`;
+        const testValue = `Trading Automation KV test ${Date.now()}`;
+
+        await env.TRADING_STORAGE.put(
+          testKey,
+          testValue,
+          { expirationTtl: 60 }
+        );
+
+        const readValue = await env.TRADING_STORAGE.get(testKey);
+        await env.TRADING_STORAGE.delete(testKey);
+
+        if (readValue !== testValue) {
+          return json({
+            status: "error",
+            message: "KV write/read verification failed."
+          }, 500);
+        }
+
+        return json({
+          status: "success",
+          message: "KV Storage write, read and delete test passed.",
+          binding: "TRADING_STORAGE"
         });
       }
 
       if (path === "/test-telegram") {
-        if (!env.TELEGRAM_BOT_TOKEN ||
-            !env.TELEGRAM_CHAT_ID) {
+        if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
           return json({
             status: "error",
-            message: "Telegram credentials missing"
+            message: "Telegram credentials missing."
           }, 500);
         }
 
@@ -420,7 +792,9 @@ export default {
           }
         );
 
-        return json(await response.json());
+        const result = await response.json();
+
+        return json(result, response.ok ? 200 : 502);
       }
 
       if (path === "/quotes") {
@@ -449,12 +823,12 @@ export default {
 
         return json({
           status: "success",
-          data: quotes[symbol] || null
+          data: quotes[symbol] || null,
+          received_at: new Date().toISOString()
         });
       }
 
-      // Phase 2: Analysis endpoint
-      if (path === "/analysis") {
+      if (path === "/analysis" || path === "/validate") {
         const symbol = url.searchParams.get("symbol") || "XAUUSD";
         const interval = url.searchParams.get("interval") || "5m";
 
@@ -474,16 +848,40 @@ export default {
           }, 400);
         }
 
-        const bars = await getCandles(symbol, interval, 100);
-        const analysis = analyzeMarket(bars);
+        if (path === "/analysis") {
+          const bars = await getCandles(symbol, interval, 100);
+          const analysis = analyzeMarket(bars);
+
+          return json({
+            symbol,
+            interval,
+            provider: "BiQuote",
+            analysis,
+            received_at: new Date().toISOString(),
+            trading: "Disabled"
+          });
+        }
+
+        const result = await validateMarket(env, symbol, interval);
+        return json(result);
+      }
+
+      if (path === "/history") {
+        const requestedLimit = Number(
+          url.searchParams.get("limit") || 20
+        );
+
+        const limit = Number.isFinite(requestedLimit)
+          ? Math.max(1, Math.min(requestedLimit, 100))
+          : 20;
+
+        const history = await readHistory(env, limit);
 
         return json({
-          symbol,
-          interval,
+          status: "success",
           provider: "BiQuote",
-          analysis,
-          received_at: new Date().toISOString(),
-          trading: "Disabled"
+          ...history,
+          note: "Stored validated signals only. This is not a verified win/loss record."
         });
       }
 
@@ -537,10 +935,13 @@ export default {
         message: "Endpoint not found",
         available: [
           "/health",
+          "/kv-test",
           "/quotes",
           "/quote?symbol=XAUUSD",
           "/candles?symbol=XAUUSD&interval=1m&limit=50",
           "/analysis?symbol=XAUUSD&interval=5m",
+          "/validate?symbol=XAUUSD&interval=5m",
+          "/history?limit=20",
           "/test-telegram"
         ]
       }, 404);
@@ -548,7 +949,7 @@ export default {
     } catch (error) {
       return json({
         status: "error",
-        message: "Market data request failed",
+        message: "Request failed",
         details: error.message,
         time: new Date().toISOString()
       }, 502);
