@@ -19,7 +19,6 @@ const MIN_CANDLES = 100;
 const MAX_PROVIDER_CANDLES = 500;
 const ANALYSIS_CANDLE_LIMIT = 200;
 
-// BiQuote M1 rolling window: request 300, archive locally.
 const ARCHIVE_FETCH_LIMIT = 300;
 const ARCHIVE_MAX_BARS = 3000;
 const CANDLE_ARCHIVE_PREFIX = "premium:candles:1m:";
@@ -237,7 +236,11 @@ function normalizeCandle(bar) {
 // RAW CANDLE FETCH
 // ============================================
 
-async function getRawCandles(symbol, interval, limit = ANALYSIS_CANDLE_LIMIT) {
+async function getRawCandles(
+  symbol,
+  interval,
+  limit = ANALYSIS_CANDLE_LIMIT
+) {
   if (!MARKETS.includes(symbol)) {
     throw new Error(`Unsupported symbol: ${symbol}`);
   }
@@ -316,7 +319,6 @@ async function collectOneMinuteHistory(env, symbol) {
     throw new Error(`Unsupported symbol: ${symbol}`);
   }
 
-  // Fetch provider's rolling M1 window.
   const providerBars = await getRawCandles(
     symbol,
     "1m",
@@ -326,7 +328,6 @@ async function collectOneMinuteHistory(env, symbol) {
   const newClosedBars = prepareClosedCandles(providerBars, "1m");
   const oldBars = await readCandleArchive(env, symbol);
 
-  // Merge by timestamp; newest value wins for duplicate timestamps.
   const merged = new Map();
 
   for (const bar of oldBars) {
@@ -347,10 +348,16 @@ async function collectOneMinuteHistory(env, symbol) {
     { expirationTtl: HISTORY_TTL_SECONDS }
   );
 
+  const oldTimestamps = new Set(oldBars.map((bar) => bar.openTime));
+  const newlyArchived = newClosedBars.filter(
+    (bar) => !oldTimestamps.has(bar.openTime)
+  ).length;
+
   return {
     symbol,
     fetched: providerBars.length,
     newlyClosed: newClosedBars.length,
+    newlyArchived,
     archived: archived.length,
     oldestTime: archived[0]?.openTime || null,
     newestTime: archived[archived.length - 1]?.openTime || null
@@ -419,7 +426,7 @@ function aggregateCandles(bars, minutes) {
 }
 
 // ============================================
-// CANDLE REQUEST ENGINE
+// CANDLE REQUEST ENGINE WITH KV FALLBACK
 // ============================================
 
 async function getCandles(
@@ -445,18 +452,46 @@ async function getCandles(
     Math.min(ARCHIVE_MAX_BARS, Number(limit) || ANALYSIS_CANDLE_LIMIT)
   );
 
-  // Native 5m and 15m candles remain directly from BiQuote.
+  // Native 5m/15m: try BiQuote first.
   if (timeframe === "5m" || timeframe === "15m") {
-    return await getRawCandles(symbol, timeframe, safeLimit);
+    try {
+      const providerBars = await getRawCandles(
+        symbol,
+        timeframe,
+        Math.min(safeLimit, MAX_PROVIDER_CANDLES)
+      );
+
+      const closed = prepareClosedCandles(providerBars, timeframe);
+
+      if (closed.length > 0) return closed.slice(-safeLimit);
+    } catch (error) {
+      // Continue to KV fallback below.
+    }
   }
 
-  // Refresh the persistent M1 archive before building synthetic candles.
-  await collectOneMinuteHistory(env, symbol);
+  // Refresh M1 archive. If provider fails, retain existing KV data.
+  try {
+    await collectOneMinuteHistory(env, symbol);
+  } catch (error) {
+    // Existing archive remains available.
+  }
 
   const oneMinuteBars = await readCandleArchive(env, symbol);
-  const minutes = Number(timeframe.replace("m", ""));
 
+  if (oneMinuteBars.length === 0) {
+    throw new Error(
+      `No provider candles or archived candles available for ${symbol} ${timeframe}`
+    );
+  }
+
+  const minutes = Number(timeframe.replace("m", ""));
   const aggregated = aggregateCandles(oneMinuteBars, minutes);
+
+  if (aggregated.length === 0) {
+    throw new Error(
+      `Insufficient contiguous archived candles for ${symbol} ${timeframe}`
+    );
+  }
 
   return aggregated.slice(-safeLimit);
 }
@@ -1141,6 +1176,7 @@ function createPaperSetup(signal) {
     riskDistance: signal.plan.riskDistance,
     status: "ACTIVE",
     tp1Hit: false,
+    alertStatus: "PENDING",
     createdAt: now,
     updatedAt: now,
     closedAt: null,
@@ -1426,8 +1462,20 @@ function formatOutcomeAlert(setup, action) {
 // TELEGRAM QUEUE
 // ============================================
 
-async function enqueueTelegram(env, message) {
-  const id = crypto.randomUUID();
+// Optional stableId makes retries reuse the same queue key.
+async function enqueueTelegram(env, message, stableId = null) {
+  const id = stableId || crypto.randomUUID();
+  const key = `${TELEGRAM_QUEUE_PREFIX}${id}`;
+
+  // Existing queue item means this alert is already queued.
+  const existing = await env.TRADING_STORAGE.get(key);
+
+  if (existing) {
+    return {
+      id,
+      alreadyQueued: true
+    };
+  }
 
   const item = {
     id,
@@ -1438,7 +1486,7 @@ async function enqueueTelegram(env, message) {
   };
 
   await env.TRADING_STORAGE.put(
-    `${TELEGRAM_QUEUE_PREFIX}${id}`,
+    key,
     JSON.stringify(item),
     { expirationTtl: TELEGRAM_QUEUE_TTL_SECONDS }
   );
@@ -1564,6 +1612,33 @@ async function saveDuplicateSignal(env, symbol, candleTime) {
 }
 
 // ============================================
+// PENDING SIGNAL ALERT RECOVERY
+// ============================================
+
+async function recoverPendingSignalAlert(env, setup) {
+  if (!setup || setup.alertStatus !== "PENDING") {
+    return false;
+  }
+
+  // Stable queue ID prevents a second queue entry on retry.
+  await enqueueTelegram(
+    env,
+    formatPremiumAlert(setup),
+    `signal-${setup.id}`
+  );
+
+  const updated = {
+    ...setup,
+    alertStatus: "QUEUED",
+    alertQueuedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+
+  await saveActiveSetup(env, updated);
+  return true;
+}
+
+// ============================================
 // PROCESS ONE MARKET
 // ============================================
 
@@ -1572,19 +1647,26 @@ async function processPremiumMarket(env, symbol, quote) {
     const activeSetup = await getActiveSetup(env, symbol);
 
     if (activeSetup) {
+      // Recover a signal alert if the previous queue write failed.
+      if (activeSetup.alertStatus === "PENDING") {
+        await recoverPendingSignalAlert(env, activeSetup);
+      }
+
       const outcome = await checkPaperSetup(env, activeSetup, quote);
 
       if (outcome.action === "TP1") {
         await enqueueTelegram(
           env,
-          formatOutcomeAlert(outcome.setup, "TP1")
+          formatOutcomeAlert(outcome.setup, "TP1"),
+          `tp1-${outcome.setup.id}`
         );
       }
 
       if (outcome.action === "CLOSED") {
         await enqueueTelegram(
           env,
-          formatOutcomeAlert(outcome.setup, "CLOSED")
+          formatOutcomeAlert(outcome.setup, "CLOSED"),
+          `closed-${outcome.setup.id}`
         );
       }
 
@@ -1628,17 +1710,20 @@ async function processPremiumMarket(env, symbol, quote) {
 
     const setup = createPaperSetup(signal);
 
+    // Save setup as PENDING before trying to queue Telegram.
     await saveActiveSetup(env, setup);
     await saveDuplicateSignal(env, symbol, candleTime);
 
-    await enqueueTelegram(env, formatPremiumAlert(setup));
+    // If this fails, the next scan will recover the PENDING alert.
+    await recoverPendingSignalAlert(env, setup);
 
     return {
       symbol,
       status: "NEW_A_PLUS_SETUP",
       direction: setup.direction,
       score: setup.score,
-      setupId: setup.id
+      setupId: setup.id,
+      alertStatus: "QUEUED"
     };
   } catch (error) {
     return {
@@ -1662,7 +1747,7 @@ async function runPremiumScan(env) {
 
   const initialQueue = await flushTelegramQueue(env);
 
-  // Candle archive is refreshed for every market on each scan.
+  // Refresh M1 archive for every market.
   const archiveResults = [];
 
   for (const symbol of MARKETS) {
