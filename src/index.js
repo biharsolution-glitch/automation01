@@ -1,3 +1,9 @@
+
+// ============================================
+// PART 1/3
+// DATA PROVIDER + CANDLE ENGINE + INDICATORS
+// ============================================
+
 const BASE_URL = "https://biquote.io/api";
 
 const MARKETS = ["BTCUSD", "XAUUSD", "USTEC", "US30"];
@@ -6,24 +12,32 @@ const TIMEFRAMES = ["1m", "2m", "3m", "5m", "10m", "15m"];
 
 const NATIVE_INTERVALS = ["1m", "5m", "15m"];
 
-const MAX_QUOTE_AGE_SECONDS = 15;
+const MAX_QUOTE_AGE_SECONDS = 30;
 const MAX_SPREAD_TO_ATR = 0.15;
 
-const HISTORY_TTL_SECONDS = 30 * 24 * 60 * 60;
-const DUPLICATE_TTL_SECONDS = 24 * 60 * 60;
-const ACTIVE_SETUP_TTL_SECONDS = 6 * 60 * 60;
+const HISTORY_TTL_SECONDS = 60 * 60 * 24 * 30;
+const DUPLICATE_TTL_SECONDS = 60 * 60 * 24;
+const ACTIVE_SETUP_TTL_SECONDS = 60 * 60 * 6;
 
 const MIN_CANDLES = 100;
 const MAX_PROVIDER_CANDLES = 500;
+const ANALYSIS_CANDLE_LIMIT = 200;
 
-const json = (data, status = 200) =>
-  new Response(JSON.stringify(data, null, 2), {
+const REQUEST_TIMEOUT_MS = 12000;
+
+// ============================================
+// BASIC HELPERS
+// ============================================
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
     status,
     headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store"
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store"
     }
   });
+}
 
 function validNumber(value) {
   const number = Number(value);
@@ -31,44 +45,128 @@ function validNumber(value) {
 }
 
 function intervalMilliseconds(interval) {
-  const match = /^(\d+)(m|h)$/.exec(interval || "");
-  if (!match) return null;
+  const match = String(interval).match(/^(\d+)m$/);
 
-  const amount = Number(match[1]);
-  return amount * (match[2] === "m" ? 60000 : 3600000);
+  if (!match) {
+    throw new Error(`Invalid timeframe: ${interval}`);
+  }
+
+  return Number(match[1]) * 60 * 1000;
 }
 
 function parseTimestamp(value) {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value < 1e12 ? value * 1000 : value;
+  if (value === null || value === undefined) {
+    return null;
   }
 
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    return Number.isFinite(parsed) ? parsed : null;
+  if (typeof value === "number") {
+    return value < 1000000000000 ? value * 1000 : value;
   }
 
-  return null;
+  const parsed = Date.parse(value);
+
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
-async function fetchJson(url, timeoutMs = 10000) {
+async function fetchJson(url, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(url, {
-      signal: controller.signal,
-      headers: { accept: "application/json" }
+      method: "GET",
+      headers: {
+        "Accept": "application/json"
+      },
+      signal: controller.signal
     });
 
     if (!response.ok) {
-      throw new Error(`Provider HTTP ${response.status}`);
+      throw new Error(
+        `BiQuote HTTP ${response.status}: ${response.statusText}`
+      );
     }
 
     return await response.json();
+
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error("BiQuote request timeout");
+    }
+
+    throw error;
+
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// ============================================
+// QUOTE ENGINE
+// ============================================
+
+function extractQuoteList(data) {
+  if (!data || typeof data !== "object") {
+    return [];
+  }
+
+  if (Array.isArray(data.quotes)) {
+    return data.quotes;
+  }
+
+  if (data.quotes && typeof data.quotes === "object") {
+    return Object.values(data.quotes);
+  }
+
+  if (Array.isArray(data.data)) {
+    return data.data;
+  }
+
+  if (data.data && typeof data.data === "object") {
+    if (Array.isArray(data.data.quotes)) {
+      return data.data.quotes;
+    }
+
+    return Object.values(data.data);
+  }
+
+  if (data.quote) {
+    return [data.quote];
+  }
+
+  return [];
+}
+
+function normalizeQuoteList(data) {
+  const list = extractQuoteList(data);
+
+  return list.map((item) => {
+    const bid = validNumber(item.bid);
+    const ask = validNumber(item.ask);
+
+    const last = validNumber(
+      item.last ?? item.price ?? item.close
+    );
+
+    const timestamp = parseTimestamp(
+      item.timestamp ??
+      item.time ??
+      item.updatedAt ??
+      item.updated_at
+    );
+
+    return {
+      symbol: String(item.symbol || "").toUpperCase(),
+      bid,
+      ask,
+      last,
+      timestamp,
+      source: item.source || null,
+      exchange: item.exchange || null,
+      marketState: item.marketState || item.market_state || null,
+      stale: item.stale === true
+    };
+  }).filter((item) => item.symbol);
 }
 
 async function getQuotes() {
@@ -78,7 +176,16 @@ async function getQuotes() {
     url.searchParams.append("symbols", symbol);
   }
 
-  return await fetchJson(url.toString());
+  const data = await fetchJson(url.toString());
+  const normalized = normalizeQuoteList(data);
+
+  const result = {};
+
+  for (const quote of normalized) {
+    result[quote.symbol] = quote;
+  }
+
+  return result;
 }
 
 async function getQuote(symbol) {
@@ -87,229 +194,329 @@ async function getQuote(symbol) {
   }
 
   const url = new URL(`${BASE_URL}/latest`);
-  url.searchParams.set("symbols", symbol);
+  url.searchParams.append("symbols", symbol);
 
   const data = await fetchJson(url.toString());
 
-  const candidates = [
-    data?.[symbol],
-    data?.data?.[symbol],
-    data?.quote,
-    data?.data?.quote,
-    data?.data?.[0],
-    data?.quotes?.[0],
-    data?.results?.[0],
-    ...(Array.isArray(data?.quotes) ? data.quotes : []),
-    ...(Array.isArray(data?.results) ? data.results : []),
-    ...(Array.isArray(data?.data) ? data.data : [])
-  ].filter(Boolean);
+  // BiQuote normally returns quotes indexed by symbol.
+  const directQuote =
+    data?.quotes?.[symbol] ??
+    data?.data?.quotes?.[symbol] ??
+    data?.quote ??
+    null;
 
-  const quote = candidates.find(
-    item => item.symbol === symbol
-  );
+  let rawQuote = directQuote;
 
-  if (!quote) {
-    throw new Error(`Quote not found: ${symbol}`);
+  if (!rawQuote) {
+    const list = normalizeQuoteList(data);
+    rawQuote = list.find((item) => item.symbol === symbol);
   }
 
-  return quote;
+  if (!rawQuote) {
+    throw new Error(`Quote not found for ${symbol}`);
+  }
+
+  const normalized = rawQuote.timestamp !== undefined &&
+    rawQuote.bid !== undefined
+    ? rawQuote
+    : normalizeQuoteList({ quotes: [rawQuote] })[0];
+
+  if (!normalized) {
+    throw new Error(`Invalid quote data for ${symbol}`);
+  }
+
+  return {
+    ...normalized,
+    symbol
+  };
 }
+
+// ============================================
+// CANDLE NORMALIZATION
+// ============================================
 
 function extractRawBars(data) {
-  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.bars)) {
+    return data.bars;
+  }
 
-  const candidates = [
-    data?.bars,
-    data?.candles,
-    data?.data?.bars,
-    data?.data?.candles,
-    data?.data,
-    data?.results
-  ];
+  if (Array.isArray(data?.data?.bars)) {
+    return data.data.bars;
+  }
 
-  return candidates.find(Array.isArray) || [];
+  if (Array.isArray(data?.data)) {
+    return data.data;
+  }
+
+  return [];
 }
 
-function normalizeCandle(item) {
-  if (!item || typeof item !== "object") return null;
+function normalizeCandle(bar) {
+  if (!bar || typeof bar !== "object") {
+    return null;
+  }
 
-  if (item.isOpen === true) return null;
+  const open = validNumber(bar.open ?? bar.o);
+  const high = validNumber(bar.high ?? bar.h);
+  const low = validNumber(bar.low ?? bar.l);
+  const close = validNumber(bar.close ?? bar.c);
 
-  const timestamp = parseTimestamp(
-    item.openTime ?? item.time ?? item.timestamp ?? item.date
+  const openTime = parseTimestamp(
+    bar.openTime ??
+    bar.open_time ??
+    bar.time ??
+    bar.timestamp ??
+    bar.t
   );
 
-  const open = validNumber(item.open);
-  const high = validNumber(item.high);
-  const low = validNumber(item.low);
-  const close = validNumber(item.close);
+  const closeTime = parseTimestamp(
+    bar.closeTime ??
+    bar.close_time ??
+    bar.endTime ??
+    bar.end_time
+  );
 
   if (
-    timestamp === null ||
     open === null ||
     high === null ||
     low === null ||
     close === null ||
-    high < low ||
-    high < Math.max(open, close) ||
-    low > Math.min(open, close)
+    openTime === null
+  ) {
+    return null;
+  }
+
+  if (
+    high < Math.max(open, close, low) ||
+    low > Math.min(open, close, high)
   ) {
     return null;
   }
 
   return {
-    openTime: new Date(timestamp).toISOString(),
-    timestamp,
+    openTime,
+    closeTime,
     open,
     high,
     low,
     close,
-    volume: validNumber(item.volume) ?? 0,
-    tickVolume: validNumber(item.tickVolume) ?? 0,
-    isOpen: false
+    volume: validNumber(bar.volume ?? bar.v) ?? 0,
+    tickVolume: validNumber(
+      bar.tickVolume ?? bar.tick_volume
+    ) ?? 0,
+    isOpen: bar.isOpen === true || bar.is_open === true
   };
 }
 
-async function getRawCandles(symbol, interval, limit = 200) {
+// ============================================
+// RAW CANDLE FETCH
+// ============================================
+
+async function getRawCandles(symbol, interval, limit = ANALYSIS_CANDLE_LIMIT) {
   if (!MARKETS.includes(symbol)) {
     throw new Error(`Unsupported symbol: ${symbol}`);
   }
 
-  const safeLimit = Math.max(
-    100,
-    Math.min(Number(limit) || 200, MAX_PROVIDER_CANDLES)
-  );
-
-  const url = new URL(`${BASE_URL}/${symbol}/ohlc`);
-  url.searchParams.set("interval", interval);
-  url.searchParams.set("limit", String(safeLimit));
-
-  const data = await fetchJson(url.toString());
-  const bars = extractRawBars(data);
-
-  const candles = bars
-    .map(normalizeCandle)
-    .filter(Boolean)
-    .sort((a, b) => a.timestamp - b.timestamp);
-
-  const unique = [];
-  let previousTimestamp = null;
-
-  for (const candle of candles) {
-    if (candle.timestamp === previousTimestamp) continue;
-
-    unique.push(candle);
-    previousTimestamp = candle.timestamp;
-  }
-
-  return unique.slice(-safeLimit);
-}
-
-function aggregateCandles(candles, targetInterval) {
-  const intervalMs = intervalMilliseconds(targetInterval);
-
-  if (!intervalMs || intervalMs % 60000 !== 0) {
-    throw new Error(`Invalid aggregation interval: ${targetInterval}`);
-  }
-
-  const requiredBars = intervalMs / 60000;
-  const groups = new Map();
-
-  for (const candle of candles) {
-    const bucket = Math.floor(candle.timestamp / intervalMs) * intervalMs;
-
-    if (!groups.has(bucket)) {
-      groups.set(bucket, []);
-    }
-
-    groups.get(bucket).push(candle);
-  }
-
-  const aggregated = [];
-
-  for (const [bucket, group] of groups.entries()) {
-    group.sort((a, b) => a.timestamp - b.timestamp);
-
-    if (group.length !== requiredBars) continue;
-
-    let complete = true;
-
-    for (let i = 0; i < group.length; i++) {
-      if (group[i].timestamp !== bucket + i * 60000) {
-        complete = false;
-        break;
-      }
-    }
-
-    if (!complete) continue;
-    if (bucket + intervalMs > Date.now()) continue;
-
-    const first = group[0];
-    const last = group[group.length - 1];
-
-    aggregated.push({
-      openTime: new Date(bucket).toISOString(),
-      timestamp: bucket,
-      open: first.open,
-      high: Math.max(...group.map(c => c.high)),
-      low: Math.min(...group.map(c => c.low)),
-      close: last.close,
-      volume: group.reduce((sum, c) => sum + c.volume, 0),
-      tickVolume: group.reduce((sum, c) => sum + c.tickVolume, 0),
-      isOpen: false
-    });
-  }
-
-  return aggregated.sort((a, b) => a.timestamp - b.timestamp);
-}
-
-async function getCandles(symbol, interval, limit = 200) {
   if (!TIMEFRAMES.includes(interval)) {
     throw new Error(`Unsupported timeframe: ${interval}`);
   }
 
-  const safeLimit = Math.max(1, Math.min(Number(limit) || 200, 500));
-
-  if (NATIVE_INTERVALS.includes(interval)) {
-    return await getRawCandles(symbol, interval, safeLimit);
-  }
-
-  const minutes = intervalMilliseconds(interval) / 60000;
-  const requiredOneMinuteBars = Math.min(
-    MAX_PROVIDER_CANDLES,
-    Math.max(100, safeLimit * minutes)
+  const safeLimit = Math.max(
+    MIN_CANDLES,
+    Math.min(MAX_PROVIDER_CANDLES, Number(limit) || ANALYSIS_CANDLE_LIMIT)
   );
 
-  const oneMinuteCandles = await getRawCandles(
+  const url = new URL(`${BASE_URL}/${symbol}/ohlc`);
+
+  url.searchParams.set("interval", interval);
+  url.searchParams.set("limit", String(safeLimit));
+
+  const data = await fetchJson(url.toString());
+
+  const rawBars = extractRawBars(data);
+
+  const bars = rawBars
+    .map(normalizeCandle)
+    .filter(Boolean)
+    .sort((a, b) => a.openTime - b.openTime);
+
+  if (bars.length === 0) {
+    throw new Error(
+      `No valid candles returned for ${symbol} ${interval}`
+    );
+  }
+
+  return bars;
+}
+
+// ============================================
+// CANDLE AGGREGATION
+// ============================================
+
+function aggregateCandles(bars, minutes) {
+  const duration = minutes * 60 * 1000;
+
+  const sorted = bars
+    .filter((bar) => bar && bar.isOpen === false)
+    .slice()
+    .sort((a, b) => a.openTime - b.openTime);
+
+  if (sorted.length === 0) {
+    return [];
+  }
+
+  const buckets = new Map();
+
+  for (const bar of sorted) {
+    const bucketStart =
+      Math.floor(bar.openTime / duration) * duration;
+
+    if (!buckets.has(bucketStart)) {
+      buckets.set(bucketStart, []);
+    }
+
+    buckets.get(bucketStart).push(bar);
+  }
+
+  const result = [];
+
+  for (const [bucketStart, group] of buckets.entries()) {
+    group.sort((a, b) => a.openTime - b.openTime);
+
+    // A complete candle needs every 1-minute bar.
+    if (group.length !== minutes) {
+      continue;
+    }
+
+    let contiguous = true;
+
+    for (let i = 1; i < group.length; i++) {
+      if (
+        group[i].openTime - group[i - 1].openTime !== 60000
+      ) {
+        contiguous = false;
+        break;
+      }
+    }
+
+    if (!contiguous) {
+      continue;
+    }
+
+    const first = group[0];
+    const last = group[group.length - 1];
+
+    result.push({
+      openTime: bucketStart,
+      closeTime: bucketStart + duration,
+      open: first.open,
+      high: Math.max(...group.map((bar) => bar.high)),
+      low: Math.min(...group.map((bar) => bar.low)),
+      close: last.close,
+      volume: group.reduce(
+        (sum, bar) => sum + bar.volume,
+        0
+      ),
+      tickVolume: group.reduce(
+        (sum, bar) => sum + bar.tickVolume,
+        0
+      ),
+      isOpen: false
+    });
+  }
+
+  return result.sort((a, b) => a.openTime - b.openTime);
+}
+
+// ============================================
+// CANDLE REQUEST ENGINE
+// ============================================
+
+async function getCandles(
+  symbol,
+  timeframe,
+  limit = ANALYSIS_CANDLE_LIMIT
+) {
+  if (!MARKETS.includes(symbol)) {
+    throw new Error(`Unsupported symbol: ${symbol}`);
+  }
+
+  if (!TIMEFRAMES.includes(timeframe)) {
+    throw new Error(`Unsupported timeframe: ${timeframe}`);
+  }
+
+  const safeLimit = Math.max(
+    MIN_CANDLES,
+    Math.min(MAX_PROVIDER_CANDLES, Number(limit) || ANALYSIS_CANDLE_LIMIT)
+  );
+
+  if (NATIVE_INTERVALS.includes(timeframe)) {
+    return await getRawCandles(
+      symbol,
+      timeframe,
+      safeLimit
+    );
+  }
+
+  const minutes = Number(timeframe.replace("m", ""));
+
+  // Request as many 1-minute bars as the provider permits.
+  // Synthetic 10-minute history may be shorter than 100 candles.
+  const requiredOneMinuteBars = Math.min(
+    MAX_PROVIDER_CANDLES,
+    Math.max(200, safeLimit * minutes + minutes * 3)
+  );
+
+  const oneMinuteBars = await getRawCandles(
     symbol,
     "1m",
     requiredOneMinuteBars
   );
 
-  return aggregateCandles(oneMinuteCandles, interval).slice(-safeLimit);
+  const aggregated = aggregateCandles(
+    oneMinuteBars,
+    minutes
+  );
+
+  if (aggregated.length === 0) {
+    throw new Error(
+      `Unable to build ${timeframe} candles for ${symbol}`
+    );
+  }
+
+  return aggregated.slice(-safeLimit);
 }
 
-function prepareClosedCandles(candles, interval) {
-  const duration = intervalMilliseconds(interval);
+// ============================================
+// CLOSED CANDLE FILTER
+// ============================================
 
-  if (!duration || !Array.isArray(candles)) return [];
-
+function prepareClosedCandles(bars, timeframe) {
+  const duration = intervalMilliseconds(timeframe);
   const now = Date.now();
 
-  return candles
-    .filter(candle => {
-      return (
-        candle &&
-        Number.isFinite(candle.timestamp) &&
-        candle.timestamp + duration <= now &&
-        candle.isOpen !== true
-      );
+  return bars
+    .filter((bar) => {
+      if (!bar || bar.isOpen === true) {
+        return false;
+      }
+
+      const endTime = bar.closeTime || bar.openTime + duration;
+
+      return endTime <= now;
     })
-    .sort((a, b) => a.timestamp - b.timestamp);
+    .slice()
+    .sort((a, b) => a.openTime - b.openTime);
 }
 
+// ============================================
+// INDICATORS
+// ============================================
+
 function calculateEMA(values, period) {
-  if (!Array.isArray(values) || values.length < period) return null;
+  if (!Array.isArray(values) || values.length < period) {
+    return null;
+  }
 
   const multiplier = 2 / (period + 1);
 
@@ -318,14 +525,16 @@ function calculateEMA(values, period) {
     .reduce((sum, value) => sum + value, 0) / period;
 
   for (let i = period; i < values.length; i++) {
-    ema = values[i] * multiplier + ema * (1 - multiplier);
+    ema = (values[i] - ema) * multiplier + ema;
   }
 
-  return ema;
+  return Number.isFinite(ema) ? ema : null;
 }
 
 function calculateRSI(values, period = 14) {
-  if (!Array.isArray(values) || values.length <= period) return null;
+  if (!Array.isArray(values) || values.length <= period) {
+    return null;
+  }
 
   let gains = 0;
   let losses = 0;
@@ -333,8 +542,11 @@ function calculateRSI(values, period = 14) {
   for (let i = 1; i <= period; i++) {
     const change = values[i] - values[i - 1];
 
-    if (change > 0) gains += change;
-    else losses += Math.abs(change);
+    if (change > 0) {
+      gains += change;
+    } else {
+      losses += Math.abs(change);
+    }
   }
 
   let averageGain = gains / period;
@@ -346,295 +558,446 @@ function calculateRSI(values, period = 14) {
     const gain = Math.max(change, 0);
     const loss = Math.max(-change, 0);
 
-    averageGain = ((averageGain * (period - 1)) + gain) / period;
-    averageLoss = ((averageLoss * (period - 1)) + loss) / period;
+    averageGain =
+      ((averageGain * (period - 1)) + gain) / period;
+
+    averageLoss =
+      ((averageLoss * (period - 1)) + loss) / period;
   }
 
-  if (averageLoss === 0) return 100;
+  // Flat market: RSI is neutral.
+  if (averageGain === 0 && averageLoss === 0) {
+    return 50;
+  }
 
-  const relativeStrength = averageGain / averageLoss;
+  if (averageLoss === 0) {
+    return 100;
+  }
 
-  return 100 - (100 / (1 + relativeStrength));
+  const rs = averageGain / averageLoss;
+
+  return 100 - (100 / (1 + rs));
 }
 
-function calculateATR(candles, period = 14) {
-  if (!Array.isArray(candles) || candles.length <= period) return null;
+function calculateATR(bars, period = 14) {
+  if (!Array.isArray(bars) || bars.length <= period) {
+    return null;
+  }
 
   const trueRanges = [];
 
-  for (let i = 1; i < candles.length; i++) {
-    const current = candles[i];
-    const previous = candles[i - 1];
+  for (let i = 1; i < bars.length; i++) {
+    const current = bars[i];
+    const previous = bars[i - 1];
+
+    const range1 = current.high - current.low;
+    const range2 = Math.abs(current.high - previous.close);
+    const range3 = Math.abs(current.low - previous.close);
 
     trueRanges.push(
-      Math.max(
-        current.high - current.low,
-        Math.abs(current.high - previous.close),
-        Math.abs(current.low - previous.close)
-      )
+      Math.max(range1, range2, range3)
     );
   }
 
-  if (trueRanges.length < period) return null;
+  if (trueRanges.length < period) {
+    return null;
+  }
 
   let atr = trueRanges
     .slice(0, period)
     .reduce((sum, value) => sum + value, 0) / period;
 
   for (let i = period; i < trueRanges.length; i++) {
-    atr = ((atr * (period - 1)) + trueRanges[i]) / period;
+    atr =
+      ((atr * (period - 1)) + trueRanges[i]) / period;
   }
 
-  return atr;
+  return Number.isFinite(atr) ? atr : null;
 }
 
-function calculateVWAP(candles) {
-  if (!Array.isArray(candles) || candles.length === 0) return null;
+function calculateVWAP(bars, period = 50) {
+  if (!Array.isArray(bars) || bars.length === 0) {
+    return null;
+  }
 
-  let totalPriceVolume = 0;
+  const selected = bars.slice(-period);
+
   let totalVolume = 0;
-  let usedTickVolume = false;
+  let totalValue = 0;
 
-  for (const candle of candles) {
+  for (const bar of selected) {
     const typicalPrice =
-      (candle.high + candle.low + candle.close) / 3;
+      (bar.high + bar.low + bar.close) / 3;
 
-    let volume = validNumber(candle.volume) || 0;
+    const volume =
+      bar.volume > 0 ? bar.volume : bar.tickVolume;
 
-    if (volume <= 0) {
-      volume = validNumber(candle.tickVolume) || 0;
-      if (volume > 0) usedTickVolume = true;
+    if (volume > 0) {
+      totalValue += typicalPrice * volume;
+      totalVolume += volume;
     }
-
-    if (volume <= 0) volume = 1;
-
-    totalPriceVolume += typicalPrice * volume;
-    totalVolume += volume;
   }
 
-  if (totalVolume <= 0) return null;
+  if (totalVolume <= 0) {
+    return null;
+  }
 
-  return {
-    value: totalPriceVolume / totalVolume,
-    method: usedTickVolume ? "tick-volume-weighted" : "volume-weighted"
-  };
+  return totalValue / totalVolume;
 }
 
-function analyzeFrame(rawCandles, interval) {
-  const candles = prepareClosedCandles(rawCandles, interval);
+// ============================================
+// MARKET ANALYSIS
+// ============================================
 
-  if (candles.length < MIN_CANDLES) {
+function analyzeFrame(bars) {
+  if (!Array.isArray(bars) || bars.length < MIN_CANDLES) {
     return {
-      status: "INSUFFICIENT_DATA",
-      interval,
-      candleCount: candles.length,
-      requiredCandles: MIN_CANDLES
+      status: "insufficient_data",
+      candleCount: bars?.length || 0
     };
   }
 
-  const closes = candles.map(c => c.close);
+  const closes = bars.map((bar) => bar.close);
 
   const ema20 = calculateEMA(closes, 20);
   const ema50 = calculateEMA(closes, 50);
-  const rsi14 = calculateRSI(closes, 14);
-  const atr14 = calculateATR(candles, 14);
-  const vwapResult = calculateVWAP(candles);
+  const rsi = calculateRSI(closes, 14);
+  const atr = calculateATR(bars, 14);
+  const vwap = calculateVWAP(bars, 50);
 
-  const candle = candles[candles.length - 1];
+  const latest = bars[bars.length - 1];
+  const previous = bars[bars.length - 2];
 
   if (
     ema20 === null ||
     ema50 === null ||
-    rsi14 === null ||
-    atr14 === null ||
-    !vwapResult
+    rsi === null ||
+    atr === null
   ) {
     return {
-      status: "INDICATOR_ERROR",
-      interval,
-      candleCount: candles.length
+      status: "indicator_error",
+      candleCount: bars.length
     };
   }
 
-  let trend = "NEUTRAL";
+  let trend = "SIDEWAYS";
 
-  if (ema20 > ema50 && candle.close > vwapResult.value) {
-    trend = "BUY";
-  } else if (ema20 < ema50 && candle.close < vwapResult.value) {
-    trend = "SELL";
+  if (ema20 > ema50) {
+    trend = "BULLISH";
+  } else if (ema20 < ema50) {
+    trend = "BEARISH";
+  }
+
+  let candleDirection = "NEUTRAL";
+
+  if (latest.close > latest.open) {
+    candleDirection = "BUY";
+  } else if (latest.close < latest.open) {
+    candleDirection = "SELL";
   }
 
   return {
     status: "success",
-    interval,
-    candleCount: candles.length,
-    candle,
+    candleCount: bars.length,
+
     ema20,
     ema50,
-    rsi14,
-    atr14,
-    vwap: vwapResult.value,
-    vwapMethod: vwapResult.method,
+    rsi,
+    atr,
+    vwap,
+
     trend,
-    candleDirection:
-      candle.close > candle.open
-        ? "BUY"
-        : candle.close < candle.open
-          ? "SELL"
-          : "NEUTRAL"
+    candleDirection,
+
+    latestClose: latest.close,
+    latestOpen: latest.open,
+    latestHigh: latest.high,
+    latestLow: latest.low,
+
+    previousClose: previous.close,
+    candleTime: latest.openTime,
+    candleCloseTime: latest.closeTime
   };
 }
 
+// ============================================
+// PART 2/3
+// PREMIUM SIGNAL ENGINE + PAPER TRADING
+// ============================================
+
+const PREMIUM_MIN_SCORE = 90;
+
+const MIN_BODY_RATIO = 0.60;
+
+const BUY_RSI_MIN = 52;
+const BUY_RSI_MAX = 67;
+
+const SELL_RSI_MIN = 33;
+const SELL_RSI_MAX = 48;
+
+const MIN_ATR_PERCENT = 0.00005;
+const MAX_ATR_PERCENT = 0.025;
+
+const ACTIVE_SETUP_PREFIX = "premium:active:";
+const PAPER_HISTORY_KEY = "premium:paper:history";
+const DUPLICATE_PREFIX = "premium:duplicate:";
+
+const MAX_PAPER_HISTORY = 500;
+const MAX_SETUP_AGE_MINUTES = 240;
+
+// ============================================
+// QUOTE VALIDATION
+// ============================================
+
 function validateQuoteFreshness(quote) {
   if (!quote) {
-    return { valid: false, reason: "QUOTE_MISSING" };
+    return {
+      valid: false,
+      reason: "QUOTE_MISSING"
+    };
   }
 
-  const bid = validNumber(quote.bid);
-  const ask = validNumber(quote.ask);
-
-  if (bid === null || ask === null || bid <= 0 || ask <= 0) {
-    return { valid: false, reason: "INVALID_BID_ASK" };
-  }
-
-  if (ask < bid) {
-    return { valid: false, reason: "INVALID_SPREAD" };
+  if (
+    !validNumber(quote.bid) ||
+    !validNumber(quote.ask) ||
+    quote.bid <= 0 ||
+    quote.ask <= 0 ||
+    quote.ask < quote.bid
+  ) {
+    return {
+      valid: false,
+      reason: "INVALID_BID_ASK"
+    };
   }
 
   if (quote.stale === true) {
-    return { valid: false, reason: "STALE_QUOTE" };
+    return {
+      valid: false,
+      reason: "STALE_QUOTE"
+    };
   }
 
   if (
     quote.marketState &&
     String(quote.marketState).toLowerCase() !== "open"
   ) {
-    return { valid: false, reason: "MARKET_CLOSED" };
+    return {
+      valid: false,
+      reason: "MARKET_NOT_OPEN"
+    };
   }
 
-  const timestamp = parseTimestamp(
-    quote.timestamp || quote.lastQuoteAt
-  );
-
-  if (timestamp === null) {
-    return { valid: false, reason: "QUOTE_TIMESTAMP_MISSING" };
+  if (!quote.timestamp) {
+    return {
+      valid: false,
+      reason: "QUOTE_TIMESTAMP_MISSING"
+    };
   }
 
-  const actualAgeSeconds = (Date.now() - timestamp) / 1000;
-  const reportedAge = validNumber(quote.quoteAgeSeconds);
+  const ageSeconds =
+    (Date.now() - quote.timestamp) / 1000;
 
   if (
-    actualAgeSeconds < -5 ||
-    actualAgeSeconds > MAX_QUOTE_AGE_SECONDS
+    ageSeconds < -5 ||
+    ageSeconds > MAX_QUOTE_AGE_SECONDS
   ) {
-    return { valid: false, reason: "QUOTE_TOO_OLD" };
-  }
-
-  if (
-    reportedAge !== null &&
-    (reportedAge < 0 || reportedAge > MAX_QUOTE_AGE_SECONDS)
-  ) {
-    return { valid: false, reason: "REPORTED_QUOTE_TOO_OLD" };
+    return {
+      valid: false,
+      reason: "QUOTE_TOO_OLD",
+      ageSeconds
+    };
   }
 
   return {
     valid: true,
-    bid,
-    ask,
-    spread: ask - bid,
-    ageSeconds: Math.max(0, actualAgeSeconds)
+    ageSeconds
   };
 }
 
 function validateQuote(quote, atr) {
   const freshness = validateQuoteFreshness(quote);
 
-  if (!freshness.valid) return freshness;
-
-  if (!Number.isFinite(atr) || atr <= 0) {
-    return { valid: false, reason: "INVALID_ATR" };
+  if (!freshness.valid) {
+    return freshness;
   }
 
-  const spreadToAtr = freshness.spread / atr;
+  if (!Number.isFinite(atr) || atr <= 0) {
+    return {
+      valid: false,
+      reason: "INVALID_ATR"
+    };
+  }
 
-  if (spreadToAtr > MAX_SPREAD_TO_ATR) {
+  const spread = quote.ask - quote.bid;
+  const midPrice = (quote.ask + quote.bid) / 2;
+
+  const spreadToATR = spread / atr;
+  const atrPercent = atr / midPrice;
+
+  if (spreadToATR > MAX_SPREAD_TO_ATR) {
     return {
       valid: false,
       reason: "SPREAD_TOO_HIGH",
-      spreadToAtr
+      spread,
+      spreadToATR
+    };
+  }
+
+  if (
+    atrPercent < MIN_ATR_PERCENT ||
+    atrPercent > MAX_ATR_PERCENT
+  ) {
+    return {
+      valid: false,
+      reason: "ATR_OUT_OF_RANGE",
+      atrPercent
     };
   }
 
   return {
-    ...freshness,
-    spreadToAtr
+    valid: true,
+    spread,
+    spreadToATR,
+    atrPercent,
+    ageSeconds: freshness.ageSeconds
   };
 }
 
-function validateLatestCandle(frame, interval) {
-  if (!frame || frame.status !== "success" || !frame.candle) {
-    return { valid: false, reason: "FRAME_NOT_READY" };
-  }
+// ============================================
+// CANDLE QUALITY
+// ============================================
 
-  const duration = intervalMilliseconds(interval);
-  const candleTime = frame.candle.timestamp;
-
-  if (!duration || !Number.isFinite(candleTime)) {
-    return { valid: false, reason: "INVALID_CANDLE_TIME" };
-  }
-
-  const candleCloseTime = candleTime + duration;
-  const ageSeconds = (Date.now() - candleCloseTime) / 1000;
-
-  if (ageSeconds < -2 || ageSeconds > (duration / 1000) * 2) {
+function getCandleQuality(analysis) {
+  if (!analysis || analysis.status !== "success") {
     return {
       valid: false,
-      reason: "CANDLE_TOO_OLD",
-      ageSeconds
+      reason: "ANALYSIS_NOT_READY"
     };
   }
 
-  return { valid: true, ageSeconds };
+  const range =
+    analysis.latestHigh - analysis.latestLow;
+
+  if (range <= 0) {
+    return {
+      valid: false,
+      reason: "INVALID_CANDLE_RANGE"
+    };
+  }
+
+  const body = Math.abs(
+    analysis.latestClose - analysis.latestOpen
+  );
+
+  const bodyRatio = body / range;
+
+  const closePosition =
+    (analysis.latestClose - analysis.latestLow) / range;
+
+  const direction = analysis.candleDirection;
+
+  if (
+    direction !== "BUY" &&
+    direction !== "SELL"
+  ) {
+    return {
+      valid: false,
+      reason: "NEUTRAL_CANDLE"
+    };
+  }
+
+  if (bodyRatio < MIN_BODY_RATIO) {
+    return {
+      valid: false,
+      reason: "WEAK_CANDLE_BODY",
+      bodyRatio
+    };
+  }
+
+  if (
+    direction === "BUY" &&
+    closePosition < 0.75
+  ) {
+    return {
+      valid: false,
+      reason: "BUY_CLOSE_NOT_STRONG",
+      closePosition
+    };
+  }
+
+  if (
+    direction === "SELL" &&
+    closePosition > 0.25
+  ) {
+    return {
+      valid: false,
+      reason: "SELL_CLOSE_NOT_STRONG",
+      closePosition
+    };
+  }
+
+  return {
+    valid: true,
+    direction,
+    bodyRatio,
+    closePosition
+  };
 }
 
-function getAlignedDirection(frame15m, frame5m, frame3m) {
+// ============================================
+// MULTI-TIMEFRAME ALIGNMENT
+// ============================================
+
+function getAlignedDirection(analyses) {
+  const required = ["15m", "5m", "3m"];
+
+  for (const timeframe of required) {
+    if (
+      !analyses[timeframe] ||
+      analyses[timeframe].status !== "success"
+    ) {
+      return {
+        valid: false,
+        reason: `MISSING_${timeframe}_DATA`
+      };
+    }
+  }
+
+  const directions = required.map((timeframe) => {
+    const frame = analyses[timeframe];
+
+    if (frame.trend === "BULLISH") {
+      return "BUY";
+    }
+
+    if (frame.trend === "BEARISH") {
+      return "SELL";
+    }
+
+    return "NEUTRAL";
+  });
+
   if (
-    !frame15m ||
-    !frame5m ||
-    !frame3m ||
-    frame15m.status !== "success" ||
-    frame5m.status !== "success" ||
-    frame3m.status !== "success"
+    directions.some((direction) => direction === "NEUTRAL")
   ) {
     return {
       valid: false,
-      reason: "TIMEFRAME_DATA_INCOMPLETE"
+      reason: "SIDEWAYS_TREND"
     };
   }
 
-  const directions = [
-    frame15m.trend,
-    frame5m.trend,
-    frame3m.trend
-  ];
-
-  if (
-    directions.some(direction => direction !== "BUY" && direction !== "SELL")
-  ) {
-    return {
-      valid: false,
-      reason: "NO_CLEAR_TREND"
-    };
-  }
-
-  if (!directions.every(direction => direction === directions[0])) {
+  if (!directions.every((direction) => direction === directions[0])) {
     return {
       valid: false,
       reason: "TIMEFRAME_MISMATCH"
     };
   }
 
-  if (frame3m.candleDirection !== directions[0]) {
+  const direction = directions[0];
+
+  if (
+    analyses["3m"].candleDirection !== direction
+  ) {
     return {
       valid: false,
       reason: "ENTRY_CANDLE_MISMATCH"
@@ -643,412 +1006,445 @@ function getAlignedDirection(frame15m, frame5m, frame3m) {
 
   return {
     valid: true,
-    direction: directions[0]
+    direction
   };
 }
 
+// ============================================
+// PREMIUM SCORE
+// ============================================
+
 function calculatePremiumScore(
-  frame15m,
-  frame5m,
-  frame3m,
-  direction,
-  spreadToAtr
+  analyses,
+  candleQuality,
+  quoteCheck,
+  direction
 ) {
   let score = 0;
   const reasons = [];
 
-  if (frame15m.trend === direction) {
-    score += 30;
-    reasons.push("15M trend aligned");
-  }
-
-  if (frame5m.trend === direction) {
+  if (analyses["15m"].trend ===
+      (direction === "BUY" ? "BULLISH" : "BEARISH")) {
     score += 25;
-    reasons.push("5M setup aligned");
+    reasons.push("15M_TREND_ALIGNED");
   }
 
-  if (
-    frame3m.trend === direction &&
-    frame3m.candleDirection === direction
-  ) {
+  if (analyses["5m"].trend ===
+      (direction === "BUY" ? "BULLISH" : "BEARISH")) {
     score += 25;
-    reasons.push("3M entry confirmation");
+    reasons.push("5M_TREND_ALIGNED");
   }
 
-  const rsi = frame3m.rsi14;
+  if (analyses["3m"].trend ===
+      (direction === "BUY" ? "BULLISH" : "BEARISH")) {
+    score += 20;
+    reasons.push("3M_TREND_ALIGNED");
+  }
+
+  const rsi = analyses["3m"].rsi;
 
   if (
     direction === "BUY" &&
-    rsi >= 50 &&
-    rsi <= 68
+    rsi >= BUY_RSI_MIN &&
+    rsi <= BUY_RSI_MAX
   ) {
     score += 10;
-    reasons.push("RSI bullish range");
-  } else if (
+    reasons.push("BUY_RSI_CONFIRMED");
+  }
+
+  if (
     direction === "SELL" &&
-    rsi >= 32 &&
-    rsi <= 50
+    rsi >= SELL_RSI_MIN &&
+    rsi <= SELL_RSI_MAX
   ) {
     score += 10;
-    reasons.push("RSI bearish range");
+    reasons.push("SELL_RSI_CONFIRMED");
   }
 
-  const candle = frame3m.candle;
-  const candleRange = candle.high - candle.low;
-  const candleBody = Math.abs(candle.close - candle.open);
+  if (candleQuality.bodyRatio >= 0.60) {
+    score += 10;
+    reasons.push("STRONG_ENTRY_CANDLE");
+  }
 
-  const bodyRatio = candleRange > 0
-    ? candleBody / candleRange
-    : 0;
-
-  if (bodyRatio >= 0.55) {
+  if (
+    direction === "BUY" &&
+    candleQuality.closePosition >= 0.75
+  ) {
     score += 5;
-    reasons.push("Strong entry candle body");
+    reasons.push("STRONG_BUY_CLOSE");
   }
 
-  if (spreadToAtr <= 0.10) {
+  if (
+    direction === "SELL" &&
+    candleQuality.closePosition <= 0.25
+  ) {
     score += 5;
-    reasons.push("Low spread relative to ATR");
+    reasons.push("STRONG_SELL_CLOSE");
   }
 
-  const grade =
-    score >= 85 ? "A" :
-    score >= 70 ? "B" :
-    "C";
+  if (quoteCheck.spreadToATR <= 0.10) {
+    score += 5;
+    reasons.push("LOW_SPREAD");
+  }
 
   return {
     score,
-    grade,
     reasons,
-    bodyRatio
+    grade: score >= PREMIUM_MIN_SCORE ? "A+" : "NO_TRADE"
   };
 }
 
-function createTradePlan(direction, quote, atr) {
-  if (
-    !Number.isFinite(atr) ||
-    atr <= 0
-  ) {
-    throw new Error("Cannot create trade plan with invalid ATR");
-  }
+// ============================================
+// TRADE PLAN
+// ============================================
 
-  const entry = direction === "BUY"
-    ? quote.ask
-    : quote.bid;
+function createTradePlan(
+  symbol,
+  direction,
+  quote,
+  atr,
+  score
+) {
+  const entry =
+    direction === "BUY"
+      ? quote.ask
+      : quote.bid;
 
   const riskDistance = atr * 1.5;
 
-  const stopLoss = direction === "BUY"
-    ? entry - riskDistance
-    : entry + riskDistance;
+  if (
+    !Number.isFinite(entry) ||
+    !Number.isFinite(riskDistance) ||
+    entry <= 0 ||
+    riskDistance <= 0
+  ) {
+    throw new Error("Invalid trade plan values");
+  }
 
-  const takeProfit1 = direction === "BUY"
-    ? entry + riskDistance * 1.5
-    : entry - riskDistance * 1.5;
+  const stopLoss =
+    direction === "BUY"
+      ? entry - riskDistance
+      : entry + riskDistance;
 
-  const takeProfit2 = direction === "BUY"
-    ? entry + riskDistance * 2
-    : entry - riskDistance * 2;
+  const target1 =
+    direction === "BUY"
+      ? entry + riskDistance * 1.5
+      : entry - riskDistance * 1.5;
+
+  const target2 =
+    direction === "BUY"
+      ? entry + riskDistance * 2
+      : entry - riskDistance * 2;
 
   return {
+    symbol,
+    direction,
     entry,
     stopLoss,
-    takeProfit1,
-    takeProfit2,
-    atr,
+    target1,
+    target2,
     riskDistance,
-    rewardRisk1: 1.5,
-    rewardRisk2: 2
+    riskReward1: 1.5,
+    riskReward2: 2,
+    atr,
+    score,
+    createdAt: new Date().toISOString()
   };
 }
 
+// ============================================
+// PREMIUM MARKET ANALYSIS
+// ============================================
+
 async function analyzePremiumMarket(symbol, quote) {
-  const [candles15m, candles5m, candles3m] = await Promise.all([
-    getCandles(symbol, "15m", 200),
-    getCandles(symbol, "5m", 200),
-    getCandles(symbol, "3m", 200)
-  ]);
+  try {
+    const timeframes = ["15m", "5m", "3m"];
 
-  const frame15m = analyzeFrame(candles15m, "15m");
-  const frame5m = analyzeFrame(candles5m, "5m");
-  const frame3m = analyzeFrame(candles3m, "3m");
+    const candleResults = await Promise.all(
+      timeframes.map(async (timeframe) => {
+        const rawBars = await getCandles(
+          symbol,
+          timeframe,
+          ANALYSIS_CANDLE_LIMIT
+        );
 
-  for (const frame of [frame15m, frame5m, frame3m]) {
-    if (frame.status !== "success") {
+        const closedBars = prepareClosedCandles(
+          rawBars,
+          timeframe
+        );
+
+        return {
+          timeframe,
+          bars: closedBars,
+          analysis: analyzeFrame(closedBars)
+        };
+      })
+    );
+
+    const analyses = {};
+
+    for (const result of candleResults) {
+      analyses[result.timeframe] = result.analysis;
+    }
+
+    for (const timeframe of timeframes) {
+      if (analyses[timeframe].status !== "success") {
+        return {
+          status: "NO_TRADE",
+          symbol,
+          reason: `${timeframe}_ANALYSIS_FAILED`,
+          analysis: analyses
+        };
+      }
+    }
+
+    const alignment = getAlignedDirection(analyses);
+
+    if (!alignment.valid) {
       return {
         status: "NO_TRADE",
         symbol,
-        reason: frame.status,
-        details: {
-          interval: frame.interval,
-          candleCount: frame.candleCount,
-          requiredCandles: frame.requiredCandles
-        }
+        reason: alignment.reason,
+        analysis: analyses
       };
     }
-  }
 
-  const candleChecks = [
-    validateLatestCandle(frame15m, "15m"),
-    validateLatestCandle(frame5m, "5m"),
-    validateLatestCandle(frame3m, "3m")
-  ];
+    const direction = alignment.direction;
 
-  const failedCandleCheck = candleChecks.find(check => !check.valid);
+    const entryAnalysis = analyses["3m"];
 
-  if (failedCandleCheck) {
-    return {
-      status: "NO_TRADE",
+    const quoteCheck = validateQuote(
+      quote,
+      entryAnalysis.atr
+    );
+
+    if (!quoteCheck.valid) {
+      return {
+        status: "NO_TRADE",
+        symbol,
+        reason: quoteCheck.reason,
+        quoteCheck,
+        analysis: analyses
+      };
+    }
+
+    const candleQuality = getCandleQuality(
+      entryAnalysis
+    );
+
+    if (!candleQuality.valid) {
+      return {
+        status: "NO_TRADE",
+        symbol,
+        reason: candleQuality.reason,
+        candleQuality,
+        analysis: analyses
+      };
+    }
+
+    const scoreResult = calculatePremiumScore(
+      analyses,
+      candleQuality,
+      quoteCheck,
+      direction
+    );
+
+    if (scoreResult.score < PREMIUM_MIN_SCORE) {
+      return {
+        status: "NO_TRADE",
+        symbol,
+        reason: "SCORE_BELOW_A_PLUS",
+        score: scoreResult.score,
+        analysis: analyses
+      };
+    }
+
+    const plan = createTradePlan(
       symbol,
-      reason: failedCandleCheck.reason
-    };
-  }
+      direction,
+      quote,
+      entryAnalysis.atr,
+      scoreResult.score
+    );
 
-  const alignment = getAlignedDirection(
-    frame15m,
-    frame5m,
-    frame3m
-  );
-
-  if (!alignment.valid) {
     return {
-      status: "NO_TRADE",
+      status: "SIGNAL",
       symbol,
-      reason: alignment.reason
+      direction,
+      grade: "A+",
+      score: scoreResult.score,
+      reasons: scoreResult.reasons,
+      plan,
+      quoteCheck,
+      candleQuality,
+      analysis: analyses
     };
-  }
 
-  const direction = alignment.direction;
-
-  const quoteCheck = validateQuote(quote, frame3m.atr14);
-
-  if (!quoteCheck.valid) {
+  } catch (error) {
     return {
-      status: "NO_TRADE",
+      status: "ERROR",
       symbol,
-      reason: quoteCheck.reason
+      reason: error.message
     };
-  }
-
-  const scoring = calculatePremiumScore(
-    frame15m,
-    frame5m,
-    frame3m,
-    direction,
-    quoteCheck.spreadToAtr
-  );
-
-  const tradePlan = createTradePlan(
-    direction,
-    quoteCheck,
-    frame3m.atr14
-  );
-
-  return {
-    status: "ANALYZED",
-    symbol,
-    direction,
-    score: scoring.score,
-    grade: scoring.grade,
-    reasons: scoring.reasons,
-    entry3mCandleTime: frame3m.candle.openTime,
-    indicators: {
-      ema20: frame3m.ema20,
-      ema50: frame3m.ema50,
-      rsi14: frame3m.rsi14,
-      atr14: frame3m.atr14,
-      vwap: frame3m.vwap,
-      vwapMethod: frame3m.vwapMethod,
-      spreadToAtr: quoteCheck.spreadToAtr
-    },
-    tradePlan
-  };
-}
-
-const ACTIVE_SETUP_PREFIX = "premium:active:";
-const PAPER_HISTORY_KEY = "premium:paper:history";
-
-async function getActiveSetup(kv, symbol) {
-  const raw = await kv.get(`${ACTIVE_SETUP_PREFIX}${symbol}`);
-
-  if (!raw) return null;
-
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
   }
 }
 
-async function saveActiveSetup(kv, setup) {
-  await kv.put(
-    `${ACTIVE_SETUP_PREFIX}${setup.symbol}`,
+// ============================================
+// KV STORAGE HELPERS
+// ============================================
+
+async function getActiveSetup(env, symbol) {
+  const key = `${ACTIVE_SETUP_PREFIX}${symbol}`;
+
+  const value = await env.TRADING_STORAGE.get(key);
+
+  return value ? JSON.parse(value) : null;
+}
+
+async function saveActiveSetup(env, setup) {
+  const key = `${ACTIVE_SETUP_PREFIX}${setup.symbol}`;
+
+  await env.TRADING_STORAGE.put(
+    key,
     JSON.stringify(setup),
-    { expirationTtl: ACTIVE_SETUP_TTL_SECONDS }
+    {
+      expirationTtl: ACTIVE_SETUP_TTL_SECONDS
+    }
   );
 }
 
-async function deleteActiveSetup(kv, symbol) {
-  await kv.delete(`${ACTIVE_SETUP_PREFIX}${symbol}`);
+async function deleteActiveSetup(env, symbol) {
+  const key = `${ACTIVE_SETUP_PREFIX}${symbol}`;
+
+  await env.TRADING_STORAGE.delete(key);
 }
 
-async function getPaperHistory(kv) {
-  const raw = await kv.get(PAPER_HISTORY_KEY);
+async function getPaperHistory(env) {
+  const value = await env.TRADING_STORAGE.get(
+    PAPER_HISTORY_KEY
+  );
 
-  if (!raw) return [];
+  if (!value) {
+    return [];
+  }
 
   try {
-    const history = JSON.parse(raw);
-    return Array.isArray(history) ? history : [];
+    const parsed = JSON.parse(value);
+
+    return Array.isArray(parsed) ? parsed : [];
+
   } catch {
     return [];
   }
 }
 
-async function addPaperHistory(kv, event) {
-  const history = await getPaperHistory(kv);
+async function addPaperHistory(env, item) {
+  const history = await getPaperHistory(env);
 
-  history.push({
-    ...event,
-    recordedAt: new Date().toISOString()
-  });
+  history.unshift(item);
 
-  await kv.put(
+  const trimmed = history.slice(0, MAX_PAPER_HISTORY);
+
+  await env.TRADING_STORAGE.put(
     PAPER_HISTORY_KEY,
-    JSON.stringify(history.slice(-500)),
-    { expirationTtl: HISTORY_TTL_SECONDS }
+    JSON.stringify(trimmed),
+    {
+      expirationTtl: HISTORY_TTL_SECONDS
+    }
   );
+
+  return trimmed;
 }
 
-async function createPaperSetup(kv, analysis) {
-  const now = Date.now();
-  const plan = analysis.tradePlan;
+// ============================================
+// PAPER SETUP CREATION
+// ============================================
 
-  const setup = {
-    id: `${analysis.symbol}-${now}`,
-    symbol: analysis.symbol,
-    direction: analysis.direction,
-    score: analysis.score,
-    grade: analysis.grade,
+function createPaperSetup(signal) {
+  const now = new Date().toISOString();
 
-    entry: plan.entry,
-    stopLoss: plan.stopLoss,
-    takeProfit1: plan.takeProfit1,
-    takeProfit2: plan.takeProfit2,
+  return {
+    id: crypto.randomUUID(),
+    symbol: signal.symbol,
+    direction: signal.direction,
+    grade: signal.grade,
+    score: signal.score,
 
-    atr: plan.atr,
-    riskDistance: plan.riskDistance,
+    entry: signal.plan.entry,
+    stopLoss: signal.plan.stopLoss,
+    target1: signal.plan.target1,
+    target2: signal.plan.target2,
 
-    entry3mCandleTime: analysis.entry3mCandleTime,
+    atr: signal.plan.atr,
+    riskDistance: signal.plan.riskDistance,
 
-    status: "OPEN",
+    status: "ACTIVE",
     tp1Hit: false,
 
-    openedAt: new Date(now).toISOString(),
-    expiresAt: now + ACTIVE_SETUP_TTL_SECONDS * 1000
+    createdAt: now,
+    updatedAt: now,
+    closedAt: null,
+
+    result: null,
+    exitPrice: null
   };
-
-  await saveActiveSetup(kv, setup);
-
-  await addPaperHistory(kv, {
-    event: "OPENED",
-    ...setup
-  });
-
-  return setup;
 }
 
-async function closePaperSetup(kv, setup, reason, exitPrice) {
-  const closedAt = Date.now();
+// ============================================
+// PAPER SETUP CLOSE
+// ============================================
 
-  const validExitPrice =
-    typeof exitPrice === "number" &&
-    Number.isFinite(exitPrice)
-      ? exitPrice
-      : null;
-
-  const updated = {
+async function closePaperSetup(
+  env,
+  setup,
+  result,
+  exitPrice,
+  reason
+) {
+  const closed = {
     ...setup,
     status: "CLOSED",
+    result,
+    exitPrice,
     closeReason: reason,
-    exitPrice: validExitPrice,
-    closedAt: new Date(closedAt).toISOString()
+    updatedAt: new Date().toISOString(),
+    closedAt: new Date().toISOString()
   };
 
-  if (validExitPrice !== null) {
-    const pnlDistance = setup.direction === "BUY"
-      ? validExitPrice - setup.entry
-      : setup.entry - validExitPrice;
+  await deleteActiveSetup(env, setup.symbol);
 
-    updated.resultDistance = pnlDistance;
-    updated.resultR = setup.riskDistance > 0
-      ? pnlDistance / setup.riskDistance
-      : null;
-  } else {
-    updated.resultDistance = null;
-    updated.resultR = null;
-  }
+  await addPaperHistory(env, closed);
 
-  await addPaperHistory(kv, {
-    event: "CLOSED",
-    ...updated
-  });
-
-  await deleteActiveSetup(kv, setup.symbol);
-
-  return updated;
+  return closed;
 }
 
-async function recordTP1(kv, setup) {
+// ============================================
+// TP1 RECORDING
+// ============================================
+
+async function recordTP1(env, setup, currentPrice) {
   const updated = {
     ...setup,
     tp1Hit: true,
-    tp1HitAt: new Date().toISOString()
+    tp1HitAt: new Date().toISOString(),
+    tp1Price: currentPrice,
+    updatedAt: new Date().toISOString()
   };
 
-  await saveActiveSetup(kv, updated);
-
-  await addPaperHistory(kv, {
-    event: "TP1",
-    id: setup.id,
-    symbol: setup.symbol,
-    direction: setup.direction,
-    entry: setup.entry,
-    takeProfit1: setup.takeProfit1
-  });
+  await saveActiveSetup(env, updated);
 
   return updated;
 }
 
-async function checkPaperSetup(kv, setup, quote) {
-  if (!setup || setup.status !== "OPEN") {
+// ============================================
+// PAPER SETUP MONITORING
+// ============================================
+
+async function checkPaperSetup(env, setup, quote) {
+  if (!setup || setup.status !== "ACTIVE") {
     return {
-      status: "NO_ACTIVE_SETUP"
-    };
-  }
-
-  // Expiry is checked before quote freshness.
-  if (Date.now() >= setup.expiresAt) {
-    const freshness = validateQuoteFreshness(quote);
-
-    const expiryPrice = freshness.valid
-      ? (setup.direction === "BUY"
-          ? freshness.bid
-          : freshness.ask)
-      : null;
-
-    const closed = await closePaperSetup(
-      kv,
-      setup,
-      "EXPIRED",
-      expiryPrice
-    );
-
-    return {
-      status: "CLOSED",
-      reason: "EXPIRED",
-      exitPriceAvailable: expiryPrice !== null,
-      setup: closed
+      action: "NONE",
+      setup
     };
   }
 
@@ -1056,185 +1452,247 @@ async function checkPaperSetup(kv, setup, quote) {
 
   if (!freshness.valid) {
     return {
-      status: "MONITORING_PAUSED",
+      action: "WAIT",
       reason: freshness.reason,
-      symbol: setup.symbol
+      setup
     };
   }
 
-  const currentPrice = setup.direction === "BUY"
-    ? freshness.bid
-    : freshness.ask;
+  const currentPrice =
+    setup.direction === "BUY"
+      ? quote.bid
+      : quote.ask;
 
-  const stopHit = setup.direction === "BUY"
-    ? currentPrice <= setup.stopLoss
-    : currentPrice >= setup.stopLoss;
+  const ageMinutes =
+    (Date.now() - Date.parse(setup.createdAt)) / 60000;
 
-  const tp1HitNow = setup.direction === "BUY"
-    ? currentPrice >= setup.takeProfit1
-    : currentPrice <= setup.takeProfit1;
-
-  const tp2Hit = setup.direction === "BUY"
-    ? currentPrice >= setup.takeProfit2
-    : currentPrice <= setup.takeProfit2;
-
-  // Conservative priority: SL first if price crosses multiple levels.
-  if (stopHit) {
+  if (ageMinutes >= MAX_SETUP_AGE_MINUTES) {
     const closed = await closePaperSetup(
-      kv,
+      env,
       setup,
-      "SL",
-      setup.stopLoss
+      "EXPIRED",
+      currentPrice,
+      "MAX_SETUP_AGE"
     );
 
     return {
-      status: "CLOSED",
-      reason: "SL",
+      action: "CLOSED",
+      result: "EXPIRED",
       setup: closed
     };
   }
 
-  let currentSetup = setup;
-  let tp1Recorded = false;
-
-  if (!currentSetup.tp1Hit && (tp1HitNow || tp2Hit)) {
-    currentSetup = await recordTP1(kv, currentSetup);
-    tp1Recorded = true;
-  }
-
-  if (tp2Hit) {
+  // Stop-loss is checked before targets.
+  if (
+    setup.direction === "BUY" &&
+    currentPrice <= setup.stopLoss
+  ) {
     const closed = await closePaperSetup(
-      kv,
-      currentSetup,
-      "TP2",
-      setup.takeProfit2
+      env,
+      setup,
+      "LOSS",
+      currentPrice,
+      "STOP_LOSS"
     );
 
     return {
-      status: "CLOSED",
-      reason: "TP2",
-      tp1Recorded,
+      action: "CLOSED",
+      result: "LOSS",
       setup: closed
     };
   }
 
-  if (tp1Recorded) {
+  if (
+    setup.direction === "SELL" &&
+    currentPrice >= setup.stopLoss
+  ) {
+    const closed = await closePaperSetup(
+      env,
+      setup,
+      "LOSS",
+      currentPrice,
+      "STOP_LOSS"
+    );
+
     return {
-      status: "TP1_HIT",
-      setup: currentSetup
+      action: "CLOSED",
+      result: "LOSS",
+      setup: closed
     };
   }
 
-  await saveActiveSetup(kv, currentSetup);
+  // TP2 is checked before TP1.
+  if (
+    setup.direction === "BUY" &&
+    currentPrice >= setup.target2
+  ) {
+    const closed = await closePaperSetup(
+      env,
+      setup,
+      "WIN",
+      currentPrice,
+      "TARGET_2"
+    );
+
+    return {
+      action: "CLOSED",
+      result: "WIN",
+      setup: closed
+    };
+  }
+
+  if (
+    setup.direction === "SELL" &&
+    currentPrice <= setup.target2
+  ) {
+    const closed = await closePaperSetup(
+      env,
+      setup,
+      "WIN",
+      currentPrice,
+      "TARGET_2"
+    );
+
+    return {
+      action: "CLOSED",
+      result: "WIN",
+      setup: closed
+    };
+  }
+
+  // TP1 is recorded only once.
+  if (
+    !setup.tp1Hit &&
+    (
+      (
+        setup.direction === "BUY" &&
+        currentPrice >= setup.target1
+      ) ||
+      (
+        setup.direction === "SELL" &&
+        currentPrice <= setup.target1
+      )
+    )
+  ) {
+    const updated = await recordTP1(
+      env,
+      setup,
+      currentPrice
+    );
+
+    return {
+      action: "TP1",
+      setup: updated
+    };
+  }
 
   return {
-    status: "MONITORING",
-    symbol: setup.symbol,
-    currentPrice,
-    setup: currentSetup
+    action: "WAIT",
+    setup
   };
 }
 
-async function getPaperSummary(kv) {
-  const history = await getPaperHistory(kv);
+// ============================================
+// PAPER SUMMARY
+// ============================================
 
-  const summary = {
-    historyEvents: history.length,
-    opened: 0,
-    tp1: 0,
-    tp2: 0,
-    sl: 0,
-    expired: 0,
-    closed: 0
+async function getPaperSummary(env) {
+  const history = await getPaperHistory(env);
+
+  const activeKeys = await env.TRADING_STORAGE.list({
+    prefix: ACTIVE_SETUP_PREFIX
+  });
+
+  const activeCount = activeKeys.keys.length;
+
+  const completed = history.filter(
+    (item) => item.status === "CLOSED"
+  );
+
+  const wins = completed.filter(
+    (item) => item.result === "WIN"
+  ).length;
+
+  const losses = completed.filter(
+    (item) => item.result === "LOSS"
+  ).length;
+
+  const expired = completed.filter(
+    (item) => item.result === "EXPIRED"
+  ).length;
+
+  const winRateBase = wins + losses;
+
+  const winRate = winRateBase > 0
+    ? Number((wins / winRateBase * 100).toFixed(2))
+    : 0;
+
+  return {
+    mode: "PAPER_MONITORING_ONLY",
+    activeSetups: activeCount,
+    totalClosed: completed.length,
+    wins,
+    losses,
+    expired,
+    winRate,
+    note: "Paper results are simulated monitoring outcomes, not guaranteed live trading results."
   };
-
-  for (const event of history) {
-    if (event.event === "OPENED") summary.opened++;
-    if (event.event === "TP1") summary.tp1++;
-
-    if (event.event === "CLOSED") {
-      summary.closed++;
-
-      if (event.closeReason === "TP2") summary.tp2++;
-      if (event.closeReason === "SL") summary.sl++;
-      if (event.closeReason === "EXPIRED") summary.expired++;
-    }
-  }
-
-  return summary;
 }
 
-// ================================
-// PART 5/6
-// TELEGRAM + PREMIUM SCAN ENGINE
-// ================================
+// ============================================
+// PART 3/3
+// TELEGRAM + RETRY QUEUE + PREMIUM SCANNER
+// API ROUTES + ADMIN AUTH + CRON
+// ============================================
 
-function extractQuoteList(payload) {
-  if (!payload) return [];
+const TELEGRAM_QUEUE_PREFIX = "telegram:queue:";
+const TELEGRAM_QUEUE_TTL_SECONDS = 60 * 60 * 24 * 7;
 
-  if (Array.isArray(payload)) return payload;
+const TELEGRAM_MAX_ATTEMPTS = 5;
+const TELEGRAM_BATCH_LIMIT = 100;
 
-  if (Array.isArray(payload.quotes)) return payload.quotes;
-  if (Array.isArray(payload.results)) return payload.results;
-  if (Array.isArray(payload.data)) return payload.data;
+const SCAN_LOCK_KEY = "premium:scan:lock";
+const SCAN_LOCK_TTL_SECONDS = 55;
+const LAST_SCAN_KEY = "premium:last_scan";
 
-  if (payload.data && Array.isArray(payload.data.quotes)) {
-    return payload.data.quotes;
-  }
-
-  if (payload.quote) return [payload.quote];
-
-  // Support object-map responses:
-  // { BTCUSD: {...}, XAUUSD: {...} }
-  const source = payload.data && !Array.isArray(payload.data)
-    ? payload.data
-    : payload;
-
-  if (source && typeof source === "object") {
-    const mapped = MARKETS
-      .filter(symbol => source[symbol])
-      .map(symbol => ({
-        symbol,
-        ...source[symbol]
-      }));
-
-    if (mapped.length) return mapped;
-  }
-
-  return [];
-}
-
-function normalizeQuoteList(payload) {
-  return extractQuoteList(payload)
-    .map(item => {
-      if (!item || typeof item !== "object") return null;
-
-      const symbol = String(
-        item.symbol || item.instrument || item.ticker || ""
-      ).toUpperCase();
-
-      if (!MARKETS.includes(symbol)) return null;
-
-      return {
-        ...item,
-        symbol
-      };
-    })
-    .filter(Boolean);
-}
+// ============================================
+// TELEGRAM SENDER
+// ============================================
 
 async function sendTelegram(env, message) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
-    return {
-      success: false,
-      error: "Telegram credentials missing"
-    };
+  const token = env.TELEGRAM_BOT_TOKEN;
+  const chatId = env.TELEGRAM_CHAT_ID;
+
+  if (!token || !chatId) {
+    throw new Error("Telegram credentials are missing");
   }
 
   const url =
-    "https://api.telegram.org/bot" +
-    env.TELEGRAM_BOT_TOKEN +
-    "/sendMessage";
+    `https://api.telegram.org/bot${token}/sendMessage`;
+
+  const response = await fetchJsonTelegram(url, {
+    chat_id: chatId,
+    text: message,
+    parse_mode: "HTML",
+    disable_web_page_preview: true
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      response.description || "Telegram send failed"
+    );
+  }
+
+  return response;
+}
+
+async function fetchJsonTelegram(url, payload) {
+  const controller = new AbortController();
+
+  const timeout = setTimeout(
+    () => controller.abort(),
+    10000
+  );
 
   try {
     const response = await fetch(url, {
@@ -1242,571 +1700,887 @@ async function sendTelegram(env, message) {
       headers: {
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({
-        chat_id: env.TELEGRAM_CHAT_ID,
-        text: message,
-        disable_web_page_preview: true
-      })
+      body: JSON.stringify(payload),
+      signal: controller.signal
     });
 
-    const result = await response.json();
+    const data = await response.json();
 
-    if (!response.ok || !result.ok) {
-      return {
-        success: false,
-        error: result.description || "Telegram API failed"
-      };
+    if (!response.ok) {
+      throw new Error(
+        data?.description ||
+        `Telegram HTTP ${response.status}`
+      );
+    }
+
+    return data;
+
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error("Telegram request timeout");
+    }
+
+    throw error;
+
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// ============================================
+// TELEGRAM MESSAGE FORMATTING
+// ============================================
+
+function formatPremiumAlert(setup) {
+  const directionEmoji =
+    setup.direction === "BUY" ? "🟢" : "🔴";
+
+  return [
+    "🚨 <b>PREMIUM A+ TRADING SIGNAL</b>",
+    "",
+    `${directionEmoji} <b>${setup.direction}</b> — ${setup.symbol}`,
+    "⭐ Grade: <b>A+</b>",
+    `📊 Score: <b>${setup.score}/100</b>`,
+    "",
+    `🎯 Entry: <code>${setup.entry}</code>`,
+    `🛑 Stop Loss: <code>${setup.stopLoss}</code>`,
+    `🥇 Target 1: <code>${setup.target1}</code>`,
+    `🥈 Target 2: <code>${setup.target2}</code>`,
+    "",
+    `📐 Risk distance: ${setup.riskDistance}`,
+    "⚖️ Risk/Reward: 1:1.5 and 1:2",
+    "",
+    "🧪 Mode: PAPER MONITORING ONLY",
+    "⚠️ Signal is not a guarantee of profit.",
+    `🕒 ${setup.createdAt}`
+  ].join("\n");
+}
+
+function formatOutcomeAlert(setup, action) {
+  if (action === "TP1") {
+    return [
+      "🎯 <b>TARGET 1 HIT</b>",
+      "",
+      `${setup.symbol} — ${setup.direction}`,
+      `Entry: <code>${setup.entry}</code>`,
+      `Target 1: <code>${setup.target1}</code>`,
+      "Paper setup remains active for Target 2 or Stop Loss.",
+      "🧪 Paper monitoring only."
+    ].join("\n");
+  }
+
+  const emoji =
+    setup.result === "WIN" ? "✅" :
+    setup.result === "LOSS" ? "❌" : "⌛";
+
+  return [
+    `${emoji} <b>PAPER SETUP CLOSED</b>`,
+    "",
+    `${setup.symbol} — ${setup.direction}`,
+    `Result: <b>${setup.result}</b>`,
+    `Reason: ${setup.closeReason || "N/A"}`,
+    `Entry: <code>${setup.entry}</code>`,
+    `Exit: <code>${setup.exitPrice}</code>`,
+    `Stop Loss: <code>${setup.stopLoss}</code>`,
+    `Target 1: <code>${setup.target1}</code>`,
+    `Target 2: <code>${setup.target2}</code>`,
+    "",
+    "🧪 Paper monitoring only."
+  ].join("\n");
+}
+
+// ============================================
+// TELEGRAM QUEUE
+// ============================================
+
+async function enqueueTelegram(env, message) {
+  const id = crypto.randomUUID();
+
+  const item = {
+    id,
+    message,
+    attempts: 0,
+    nextAttemptAt: Date.now(),
+    createdAt: new Date().toISOString()
+  };
+
+  await env.TRADING_STORAGE.put(
+    `${TELEGRAM_QUEUE_PREFIX}${id}`,
+    JSON.stringify(item),
+    {
+      expirationTtl: TELEGRAM_QUEUE_TTL_SECONDS
+    }
+  );
+
+  return item;
+}
+
+async function flushTelegramQueue(env) {
+  let sent = 0;
+  let failed = 0;
+  let discarded = 0;
+  let checked = 0;
+
+  let cursor = undefined;
+  let pages = 0;
+
+  try {
+    while (
+      checked < TELEGRAM_BATCH_LIMIT &&
+      pages < 5
+    ) {
+      const result = await env.TRADING_STORAGE.list({
+        prefix: TELEGRAM_QUEUE_PREFIX,
+        limit: 100,
+        cursor
+      });
+
+      pages++;
+
+      for (const key of result.keys) {
+        if (checked >= TELEGRAM_BATCH_LIMIT) {
+          break;
+        }
+
+        checked++;
+
+        const raw = await env.TRADING_STORAGE.get(key.name);
+
+        if (!raw) {
+          continue;
+        }
+
+        let item;
+
+        try {
+          item = JSON.parse(raw);
+        } catch {
+          await env.TRADING_STORAGE.delete(key.name);
+          discarded++;
+          continue;
+        }
+
+        if (
+          item.nextAttemptAt &&
+          item.nextAttemptAt > Date.now()
+        ) {
+          continue;
+        }
+
+        try {
+          await sendTelegram(env, item.message);
+
+          await env.TRADING_STORAGE.delete(key.name);
+
+          sent++;
+
+        } catch (error) {
+          item.attempts = (item.attempts || 0) + 1;
+          item.lastError = error.message;
+          item.lastAttemptAt = new Date().toISOString();
+
+          if (item.attempts >= TELEGRAM_MAX_ATTEMPTS) {
+            await env.TRADING_STORAGE.delete(key.name);
+            discarded++;
+            continue;
+          }
+
+          // Exponential retry delay, capped at 30 minutes.
+          const delayMs = Math.min(
+            30 * 60 * 1000,
+            30000 * Math.pow(2, item.attempts - 1)
+          );
+
+          item.nextAttemptAt = Date.now() + delayMs;
+
+          await env.TRADING_STORAGE.put(
+            key.name,
+            JSON.stringify(item),
+            {
+              expirationTtl: TELEGRAM_QUEUE_TTL_SECONDS
+            }
+          );
+
+          failed++;
+        }
+      }
+
+      if (result.list_complete || !result.cursor) {
+        break;
+      }
+
+      cursor = result.cursor;
     }
 
     return {
-      success: true
+      status: "completed",
+      checked,
+      sent,
+      failed,
+      discarded
     };
 
   } catch (error) {
     return {
-      success: false,
-      error: String(error.message || error)
+      status: "error",
+      checked,
+      sent,
+      failed,
+      discarded,
+      error: error.message
     };
   }
 }
 
-function formatPremiumAlert(analysis, setup) {
-  const direction = setup.direction;
+// ============================================
+// DUPLICATE SIGNAL PROTECTION
+// ============================================
 
-  return [
-    "🚨 PREMIUM A-GRADE SETUP",
-    "",
-    (direction === "BUY" ? "🟢 BUY" : "🔴 SELL"),
-    "📊 Market: " + setup.symbol,
-    "⏱ Timeframe: 3m",
-    "⭐ Grade: " + setup.grade,
-    "🎯 Score: " + setup.score + "/100",
-    "",
-    "Entry: " + setup.entry,
-    "Stop Loss: " + setup.stopLoss,
-    "Target 1: " + setup.takeProfit1,
-    "Target 2: " + setup.takeProfit2,
-    "",
-    "Risk Distance: " + setup.riskDistance,
-    "Risk/Reward: 1:1.5 and 1:2",
-    "",
-    "📌 Mode: PAPER MONITORING ONLY",
-    "⚠️ Signal is not guaranteed.",
-    "Confirm price and risk before any manual trade."
-  ].join("\n");
+function duplicateSignalKey(symbol, candleTime) {
+  return `${DUPLICATE_PREFIX}${symbol}:${candleTime}`;
 }
 
-function formatOutcomeAlert(setup, event) {
-  const lines = [
-    "📢 PAPER TRADE UPDATE",
-    "",
-    "Market: " + setup.symbol,
-    "Direction: " + setup.direction,
-    "Entry: " + setup.entry,
-    "Event: " + event
-  ];
+async function hasDuplicateSignal(env, symbol, candleTime) {
+  const key = duplicateSignalKey(symbol, candleTime);
 
-  if (setup.exitPrice !== undefined) {
-    lines.push("Exit: " + setup.exitPrice);
-  }
+  const value = await env.TRADING_STORAGE.get(key);
 
-  if (setup.resultR !== undefined) {
-    lines.push("Result: " + setup.resultR + "R");
-  }
-
-  lines.push("");
-  lines.push("Mode: PAPER ONLY");
-
-  return lines.join("\n");
+  return value !== null;
 }
 
-function duplicateSignalKey(analysis) {
-  const candleTime = analysis.entry3mCandleTime || "unknown";
+async function saveDuplicateSignal(env, symbol, candleTime) {
+  const key = duplicateSignalKey(symbol, candleTime);
 
-  // Direction intentionally excluded.
-  // This prevents BUY/SELL repeat alerts on the same candle.
-  return "premium:duplicate:" +
-    analysis.symbol + ":" +
-    candleTime;
+  await env.TRADING_STORAGE.put(
+    key,
+    new Date().toISOString(),
+    {
+      expirationTtl: DUPLICATE_TTL_SECONDS
+    }
+  );
 }
+
+// ============================================
+// PROCESS ONE MARKET
+// ============================================
 
 async function processPremiumMarket(env, symbol, quote) {
-  const kv = env.TRADING_STORAGE;
+  try {
+    // Always monitor an existing setup first.
+    const activeSetup = await getActiveSetup(env, symbol);
 
-  if (!kv) {
+    if (activeSetup) {
+      const outcome = await checkPaperSetup(
+        env,
+        activeSetup,
+        quote
+      );
+
+      if (outcome.action === "TP1") {
+        await enqueueTelegram(
+          env,
+          formatOutcomeAlert(outcome.setup, "TP1")
+        );
+      }
+
+      if (outcome.action === "CLOSED") {
+        await enqueueTelegram(
+          env,
+          formatOutcomeAlert(outcome.setup, "CLOSED")
+        );
+      }
+
+      return {
+        symbol,
+        status: "ACTIVE_SETUP_MONITORED",
+        action: outcome.action,
+        reason: outcome.reason || null
+      };
+    }
+
+    const signal = await analyzePremiumMarket(
+      symbol,
+      quote
+    );
+
+    if (signal.status !== "SIGNAL") {
+      return {
+        symbol,
+        status: signal.status,
+        reason: signal.reason || "NO_SIGNAL",
+        score: signal.score || null
+      };
+    }
+
+    const candleTime =
+      signal.analysis["3m"].candleTime;
+
+    if (!candleTime) {
+      return {
+        symbol,
+        status: "NO_TRADE",
+        reason: "ENTRY_CANDLE_TIME_MISSING"
+      };
+    }
+
+    const duplicate = await hasDuplicateSignal(
+      env,
+      symbol,
+      candleTime
+    );
+
+    if (duplicate) {
+      return {
+        symbol,
+        status: "DUPLICATE_BLOCKED",
+        candleTime
+      };
+    }
+
+    const setup = createPaperSetup(signal);
+
+    await saveActiveSetup(env, setup);
+
+    await saveDuplicateSignal(
+      env,
+      symbol,
+      candleTime
+    );
+
+    await enqueueTelegram(
+      env,
+      formatPremiumAlert(setup)
+    );
+
+    return {
+      symbol,
+      status: "NEW_A_PLUS_SETUP",
+      direction: setup.direction,
+      score: setup.score,
+      setupId: setup.id
+    };
+
+  } catch (error) {
     return {
       symbol,
       status: "ERROR",
-      reason: "TRADING_STORAGE KV binding missing"
+      error: error.message
     };
   }
-
-  // First manage any existing paper setup.
-  const active = await getActiveSetup(kv, symbol);
-
-  if (active) {
-    const outcome = await checkPaperSetup(kv, active, quote);
-
-    if (outcome.status === "TP1_HIT") {
-      const alert = await sendTelegram(
-        env,
-        formatOutcomeAlert(outcome.setup, "TARGET 1 HIT")
-      );
-
-      return {
-        symbol,
-        status: "ACTIVE",
-        event: "TP1_HIT",
-        telegram: alert.success ? "SENT" : "FAILED"
-      };
-    }
-
-    if (outcome.status === "CLOSED") {
-      const alert = await sendTelegram(
-        env,
-        formatOutcomeAlert(
-          outcome.setup,
-          outcome.setup.closeReason || "CLOSED"
-        )
-      );
-
-      return {
-        symbol,
-        status: "CLOSED",
-        event: outcome.setup.closeReason,
-        telegram: alert.success ? "SENT" : "FAILED"
-      };
-    }
-
-    return {
-      symbol,
-      status: "ACTIVE",
-      event: outcome.status || "MONITORING"
-    };
-  }
-
-  // No active setup: analyze market.
-  const analysis = await analyzePremiumMarket(symbol, quote);
-
-  if (!analysis || analysis.status !== "ANALYZED") {
-    return {
-      symbol,
-      status: "NO_TRADE",
-      reason: analysis?.reason || "Analysis unavailable"
-    };
-  }
-
-  // Only A-grade setups can create paper alerts.
-  if (analysis.grade !== "A" || analysis.score < 85) {
-    return {
-      symbol,
-      status: "FILTERED",
-      grade: analysis.grade,
-      score: analysis.score,
-      reason: "A-grade threshold not reached"
-    };
-  }
-
-  const duplicateKey = duplicateSignalKey(analysis);
-  const alreadySent = await kv.get(duplicateKey);
-
-  if (alreadySent) {
-    return {
-      symbol,
-      status: "DUPLICATE_BLOCKED",
-      score: analysis.score
-    };
-  }
-
-  // Create paper setup before Telegram.
-  // This avoids creating repeated setups if Telegram fails.
-  const setup = await createPaperSetup(kv, analysis);
-
-  if (!setup) {
-    return {
-      symbol,
-      status: "SETUP_NOT_CREATED"
-    };
-  }
-
-  // Mark this candle as processed.
-  await kv.put(
-    duplicateKey,
-    "processed",
-    { expirationTtl: DUPLICATE_TTL_SECONDS }
-  );
-
-  const telegram = await sendTelegram(
-    env,
-    formatPremiumAlert(analysis, setup)
-  );
-
-  return {
-    symbol,
-    status: "NEW_PAPER_SETUP",
-    grade: analysis.grade,
-    score: analysis.score,
-    direction: analysis.direction,
-    telegram: telegram.success ? "SENT" : "FAILED",
-    telegramError: telegram.success ? undefined : telegram.error
-  };
 }
+
+// ============================================
+// PREMIUM SCAN ENGINE
+// ============================================
 
 async function runPremiumScan(env) {
   const startedAt = new Date().toISOString();
 
-  const result = {
-    status: "completed",
-    startedAt,
-    completedAt: null,
-    checked: 0,
-    markets: [],
-    errors: []
-  };
+  const results = [];
+
+  let quoteData = {};
+  let quoteError = null;
+
+  const initialQueue = await flushTelegramQueue(env);
 
   try {
-    const rawQuotes = await getQuotes();
-    const quotes = normalizeQuoteList(rawQuotes);
+    quoteData = await getQuotes();
+  } catch (error) {
+    quoteError = error.message;
+  }
 
+  if (!quoteError) {
     for (const symbol of MARKETS) {
-      result.checked++;
-
-      const quote = quotes.find(q => q.symbol === symbol);
+      const quote = quoteData[symbol];
 
       if (!quote) {
-        result.markets.push({
+        results.push({
           symbol,
-          status: "QUOTE_MISSING"
+          status: "ERROR",
+          error: "QUOTE_NOT_AVAILABLE"
         });
+
         continue;
       }
 
-      try {
-        const marketResult = await processPremiumMarket(
-          env,
-          symbol,
-          quote
-        );
+      const result = await processPremiumMarket(
+        env,
+        symbol,
+        quote
+      );
 
-        result.markets.push(marketResult);
-
-      } catch (error) {
-        result.errors.push({
-          symbol,
-          error: String(error.message || error)
-        });
-
-        result.markets.push({
-          symbol,
-          status: "ERROR",
-          reason: String(error.message || error)
-        });
-      }
+      results.push(result);
     }
-
-  } catch (error) {
-    result.status = "failed";
-    result.errors.push({
-      error: String(error.message || error)
-    });
   }
 
-  result.completedAt = new Date().toISOString();
+  const finalQueue = await flushTelegramQueue(env);
 
-  if (env.TRADING_STORAGE) {
-    await env.TRADING_STORAGE.put(
-      "premium:scan:last",
-      JSON.stringify(result),
-      { expirationTtl: 7 * 24 * 60 * 60 }
-    );
-  }
+  const summary = {
+    status: quoteError ? "partial_error" : "completed",
+    mode: "PAPER_MONITORING_ONLY",
+    trading: "DISABLED",
+    startedAt,
+    completedAt: new Date().toISOString(),
+    marketsChecked: results.length,
+    quoteError,
+    results,
+    telegram: {
+      initial: initialQueue,
+      final: finalQueue
+    }
+  };
 
-  return result;
+  await env.TRADING_STORAGE.put(
+    LAST_SCAN_KEY,
+    JSON.stringify(summary),
+    {
+      expirationTtl: 60 * 60 * 24 * 7
+    }
+  );
+
+  return summary;
 }
 
+// ============================================
+// SCAN STATUS
+// ============================================
+
 async function getPremiumScanStatus(env) {
-  if (!env.TRADING_STORAGE) {
+  const value = await env.TRADING_STORAGE.get(
+    LAST_SCAN_KEY
+  );
+
+  if (!value) {
     return {
-      status: "error",
-      reason: "TRADING_STORAGE KV binding missing"
+      status: "no_scan_yet",
+      scheduler: "Cloudflare Cron",
+      expectedFrequency: "Every minute",
+      timezone: "UTC",
+      trading: "Disabled",
+      mode: "Paper monitoring only"
     };
   }
 
-  const saved = await env.TRADING_STORAGE.get(
-    "premium:scan:last",
-    "json"
-  );
-
-  return saved || {
-    status: "waiting",
-    message: "No scan has completed yet"
-  };
+  try {
+    return JSON.parse(value);
+  } catch {
+    return {
+      status: "error",
+      reason: "INVALID_SCAN_STATUS_DATA"
+    };
+  }
 }
 
-// ================================
-// END PART 5/6
-// ================================
+// ============================================
+// ACTIVE SETUPS
+// ============================================
 
-// ================================
-// PART 6/6
-// API ROUTES + ADMIN + CRON
-// ================================
-
-const SCAN_LOCK_KEY = "premium:scan:lock";
-const SCAN_LOCK_SECONDS = 50;
-
-function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store"
-    }
+async function getAllActiveSetups(env) {
+  const result = await env.TRADING_STORAGE.list({
+    prefix: ACTIVE_SETUP_PREFIX,
+    limit: 100
   });
+
+  const setups = [];
+
+  for (const key of result.keys) {
+    const value = await env.TRADING_STORAGE.get(key.name);
+
+    if (!value) {
+      continue;
+    }
+
+    try {
+      setups.push(JSON.parse(value));
+    } catch {
+      // Ignore malformed setup.
+    }
+  }
+
+  return setups;
 }
+
+// ============================================
+// ADMIN AUTHENTICATION
+// ============================================
 
 function isAdminAuthorized(request, env) {
   const secret = env.ADMIN_SECRET;
 
-  if (!secret) return false;
+  if (!secret) {
+    return false;
+  }
 
-  const authorization = request.headers.get("Authorization") || "";
+  const authorization =
+    request.headers.get("Authorization") || "";
 
-  return authorization === "Bearer " + secret;
+  return authorization === `Bearer ${secret}`;
 }
 
+function unauthorizedResponse() {
+  return json({
+    status: "error",
+    message: "Unauthorized"
+  }, 401);
+}
+
+// ============================================
+// SCAN LOCK
+// ============================================
+
 async function runLockedPremiumScan(env) {
-  const kv = env.TRADING_STORAGE;
-
-  if (!kv) {
-    return {
-      status: "error",
-      reason: "TRADING_STORAGE KV binding missing"
-    };
-  }
-
-  // Best-effort lock. Cloudflare KV is not transactional.
-  const existingLock = await kv.get(SCAN_LOCK_KEY);
-
-  if (existingLock) {
-    return {
-      status: "skipped",
-      reason: "Another scan appears to be running"
-    };
-  }
-
   const lockId = crypto.randomUUID();
 
-  await kv.put(
-    SCAN_LOCK_KEY,
-    lockId,
-    { expirationTtl: SCAN_LOCK_SECONDS }
-  );
-
   try {
+    const existing = await env.TRADING_STORAGE.get(
+      SCAN_LOCK_KEY
+    );
+
+    if (existing) {
+      return {
+        status: "skipped",
+        reason: "SCAN_ALREADY_RUNNING"
+      };
+    }
+
+    await env.TRADING_STORAGE.put(
+      SCAN_LOCK_KEY,
+      lockId,
+      {
+        expirationTtl: SCAN_LOCK_TTL_SECONDS
+      }
+    );
+
+    // KV locks are best-effort, not atomic.
+    // A rare overlapping scan is still possible.
     return await runPremiumScan(env);
 
   } finally {
-    const currentLock = await kv.get(SCAN_LOCK_KEY);
+    const current = await env.TRADING_STORAGE.get(
+      SCAN_LOCK_KEY
+    );
 
-    if (currentLock === lockId) {
-      await kv.delete(SCAN_LOCK_KEY);
+    if (current === lockId) {
+      await env.TRADING_STORAGE.delete(
+        SCAN_LOCK_KEY
+      );
     }
   }
 }
 
-async function handleWorkerRequest(request, env) {
+// ============================================
+// API ROUTES
+// ============================================
+
+async function handleRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
 
-  if (path === "/" || path === "/health") {
-    return jsonResponse({
+  // ------------------------------------------
+  // PUBLIC ROUTES
+  // ------------------------------------------
+
+  if (path === "/" && method === "GET") {
+    return json({
+      name: "Trading Automation",
       status: "online",
-      worker: "automation01",
-      mode: "Paper monitoring only",
+      mode: "PAPER_MONITORING_ONLY",
+      trading: "DISABLED",
       markets: MARKETS,
-      timeframes: TIMEFRAMES,
+      timeframes: TIMEFRAMES
+    });
+  }
+
+  if (path === "/health" && method === "GET") {
+    return json({
+      status: "success",
+      worker: "automation01",
+      provider: "BiQuote",
+      markets: MARKETS,
+      mode: "Paper monitoring only",
       trading: "Disabled",
-      timestamp: new Date().toISOString()
+      time: new Date().toISOString()
     });
   }
 
   if (path === "/quotes" && method === "GET") {
-    const quotes = await getQuotes();
-    return jsonResponse(quotes);
+    try {
+      return json({
+        status: "success",
+        quotes: await getQuotes()
+      });
+    } catch (error) {
+      return json({
+        status: "error",
+        message: error.message
+      }, 502);
+    }
   }
 
   if (path === "/quote" && method === "GET") {
-    const symbol = String(
+    const symbol = (
       url.searchParams.get("symbol") || ""
     ).toUpperCase();
 
-    if (!MARKETS.includes(symbol)) {
-      return jsonResponse({
+    try {
+      return json({
+        status: "success",
+        quote: await getQuote(symbol)
+      });
+    } catch (error) {
+      return json({
         status: "error",
-        message: "Invalid symbol",
-        allowed: MARKETS
+        message: error.message
       }, 400);
     }
-
-    return jsonResponse(await getQuote(symbol));
   }
 
   if (path === "/candles" && method === "GET") {
-    const symbol = String(
+    const symbol = (
       url.searchParams.get("symbol") || ""
     ).toUpperCase();
 
-    const interval = String(
-      url.searchParams.get("interval") || "1m"
+    const timeframe =
+      url.searchParams.get("timeframe") || "5m";
+
+    const limit = Number(
+      url.searchParams.get("limit") || ANALYSIS_CANDLE_LIMIT
     );
 
-    const limit = Math.min(
-      500,
-      Math.max(1, Number(url.searchParams.get("limit")) || 100)
-    );
+    try {
+      const candles = await getCandles(
+        symbol,
+        timeframe,
+        limit
+      );
 
-    if (!MARKETS.includes(symbol)) {
-      return jsonResponse({
+      const closed = prepareClosedCandles(
+        candles,
+        timeframe
+      );
+
+      return json({
+        status: "success",
+        symbol,
+        timeframe,
+        count: closed.length,
+        candles: closed
+      });
+
+    } catch (error) {
+      return json({
         status: "error",
-        message: "Invalid symbol"
+        message: error.message
       }, 400);
     }
-
-    if (!TIMEFRAMES.includes(interval)) {
-      return jsonResponse({
-        status: "error",
-        message: "Invalid interval",
-        allowed: TIMEFRAMES
-      }, 400);
-    }
-
-    const candles = await getCandles(symbol, interval, limit);
-
-    return jsonResponse({
-      status: "success",
-      symbol,
-      interval,
-      count: candles.length,
-      candles
-    });
   }
 
   if (path === "/analysis" && method === "GET") {
-    const symbol = String(
+    const symbol = (
       url.searchParams.get("symbol") || ""
     ).toUpperCase();
 
     if (!MARKETS.includes(symbol)) {
-      return jsonResponse({
+      return json({
         status: "error",
-        message: "Invalid symbol"
+        message: "Unsupported symbol"
       }, 400);
     }
 
-    const quote = await getQuote(symbol);
-    const analysis = await analyzePremiumMarket(symbol, quote);
+    try {
+      const timeframes = ["15m", "5m", "3m"];
 
-    return jsonResponse(analysis);
+      const output = {};
+
+      for (const timeframe of timeframes) {
+        const candles = await getCandles(
+          symbol,
+          timeframe,
+          ANALYSIS_CANDLE_LIMIT
+        );
+
+        const closed = prepareClosedCandles(
+          candles,
+          timeframe
+        );
+
+        output[timeframe] = analyzeFrame(closed);
+      }
+
+      return json({
+        status: "success",
+        symbol,
+        analysis: output
+      });
+
+    } catch (error) {
+      return json({
+        status: "error",
+        message: error.message
+      }, 502);
+    }
   }
 
-  // All remaining routes require admin authentication.
+  // ------------------------------------------
+  // PROTECTED ROUTES
+  // ------------------------------------------
+
   const protectedRoutes = [
     "/scan",
     "/scan-status",
     "/active",
     "/paper-summary",
     "/history",
-    "/test-telegram"
+    "/test-telegram",
+    "/telegram-queue"
   ];
 
   if (protectedRoutes.includes(path)) {
     if (!isAdminAuthorized(request, env)) {
-      return jsonResponse({
-        status: "unauthorized",
-        message: "Valid ADMIN_SECRET is required"
-      }, 401);
+      return unauthorizedResponse();
     }
   }
 
   if (path === "/scan" && method === "POST") {
-    const result = await runLockedPremiumScan(env);
-    return jsonResponse(result);
+    try {
+      const result = await runLockedPremiumScan(env);
+
+      return json(result);
+
+    } catch (error) {
+      return json({
+        status: "error",
+        message: error.message
+      }, 500);
+    }
   }
 
   if (path === "/scan-status" && method === "GET") {
-    return jsonResponse(await getPremiumScanStatus(env));
+    return json(
+      await getPremiumScanStatus(env)
+    );
   }
 
   if (path === "/active" && method === "GET") {
-    if (!env.TRADING_STORAGE) {
-      return jsonResponse({
-        status: "error",
-        message: "TRADING_STORAGE binding missing"
-      }, 500);
-    }
-
-    const active = {};
-
-    for (const symbol of MARKETS) {
-      active[symbol] = await getActiveSetup(
-        env.TRADING_STORAGE,
-        symbol
-      );
-    }
-
-    return jsonResponse(active);
+    return json({
+      status: "success",
+      activeSetups: await getAllActiveSetups(env)
+    });
   }
 
   if (path === "/paper-summary" && method === "GET") {
-    return jsonResponse(
-      await getPaperSummary(env.TRADING_STORAGE)
+    return json(
+      await getPaperSummary(env)
     );
   }
 
   if (path === "/history" && method === "GET") {
-    return jsonResponse(
-      await getPaperHistory(env.TRADING_STORAGE)
-    );
+    return json({
+      status: "success",
+      history: await getPaperHistory(env)
+    });
   }
 
   if (path === "/test-telegram" && method === "GET") {
-    const result = await sendTelegram(
-      env,
-      "✅ Trading Automation connected successfully!\nTelegram alerts are working."
-    );
+    try {
+      await sendTelegram(
+        env,
+        "✅ <b>Trading Automation connected successfully!</b>\nTelegram alerts are working.\nMode: Paper monitoring only."
+      );
 
-    return jsonResponse(result, result.success ? 200 : 500);
+      return json({
+        status: "success",
+        message: "Telegram test message sent"
+      });
+
+    } catch (error) {
+      return json({
+        status: "error",
+        message: error.message
+      }, 502);
+    }
   }
 
-  return jsonResponse({
-    status: "not_found",
+  if (path === "/telegram-queue" && method === "GET") {
+    const result = await env.TRADING_STORAGE.list({
+      prefix: TELEGRAM_QUEUE_PREFIX,
+      limit: 100
+    });
+
+    const items = [];
+
+    for (const key of result.keys) {
+      const value = await env.TRADING_STORAGE.get(key.name);
+
+      if (!value) {
+        continue;
+      }
+
+      try {
+        const item = JSON.parse(value);
+
+        items.push({
+          id: item.id,
+          attempts: item.attempts,
+          nextAttemptAt: item.nextAttemptAt,
+          createdAt: item.createdAt,
+          lastError: item.lastError || null
+        });
+
+      } catch {
+        // Ignore malformed queue entry.
+      }
+    }
+
+    return json({
+      status: "success",
+      count: items.length,
+      items
+    });
+  }
+
+  return json({
+    status: "error",
+    message: "Route not found",
     path
   }, 404);
 }
 
+// ============================================
+// CLOUDFLARE WORKER EXPORT
+// ============================================
+
 export default {
   async fetch(request, env, ctx) {
     try {
-      return await handleWorkerRequest(request, env);
+      return await handleRequest(request, env);
 
     } catch (error) {
-      return jsonResponse({
+      return json({
         status: "error",
-        message: String(error.message || error),
-        timestamp: new Date().toISOString()
+        message: error.message
       }, 500);
     }
   },
 
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      runLockedPremiumScan(env)
+      runLockedPremiumScan(env).catch(async (error) => {
+        const failure = {
+          status: "error",
+          message: error.message,
+          time: new Date().toISOString()
+        };
+
+        await env.TRADING_STORAGE.put(
+          LAST_SCAN_KEY,
+          JSON.stringify(failure),
+          {
+            expirationTtl: 60 * 60 * 24 * 7
+          }
+        );
+      })
     );
   }
 };
-
-// ================================
-// END PART 6/6
-// ================================
