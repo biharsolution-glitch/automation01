@@ -1302,7 +1302,7 @@ const TELEGRAM_MAX_ATTEMPTS = 5;
 const TELEGRAM_BATCH_LIMIT = 100;
 
 const SCAN_LOCK_KEY = "premium:scan:lock";
-const SCAN_LOCK_TTL_SECONDS = 55;
+const SCAN_LOCK_TTL_SECONDS = 60;
 const LAST_SCAN_KEY = "premium:last_scan";
 
 // ============================================
