@@ -13,17 +13,118 @@ const MAX_SPREAD_TO_ATR = 0.15;
 
 const HISTORY_TTL_SECONDS = 60 * 60 * 24 * 30;
 const DUPLICATE_TTL_SECONDS = 60 * 60 * 24;
-const ACTIVE_SETUP_TTL_SECONDS = 60 * 60 * 6;
+const ACTIVE_SETUP_TTL_SECONDS = 60 * 60 * 24 * 7;
 
 const MIN_CANDLES = 100;
 const MAX_PROVIDER_CANDLES = 500;
 const ANALYSIS_CANDLE_LIMIT = 200;
 
 const ARCHIVE_FETCH_LIMIT = 300;
-const ARCHIVE_MAX_BARS = 3000;
+const ARCHIVE_MAX_BARS = 700;
 const CANDLE_ARCHIVE_PREFIX = "premium:candles:1m:";
 
 const REQUEST_TIMEOUT_MS = 12000;
+
+// ============================================
+// D1 STORAGE (KV jaisa interface)
+// Binding name: DB
+// ============================================
+
+let schemaReady = false;
+
+function createD1Store(db) {
+  return {
+    async get(key) {
+      const row = await db.prepare(
+        "SELECT v FROM kv WHERE k = ? AND (exp IS NULL OR exp > ?)"
+      ).bind(key, Date.now()).first();
+      return row ? row.v : null;
+    },
+
+    async put(key, value, options = {}) {
+      const exp = options.expirationTtl
+        ? Date.now() + options.expirationTtl * 1000
+        : null;
+      await db.prepare(
+        "INSERT INTO kv (k, v, exp) VALUES (?, ?, ?) " +
+        "ON CONFLICT(k) DO UPDATE SET v = excluded.v, exp = excluded.exp"
+      ).bind(key, value, exp).run();
+    },
+
+    async delete(key) {
+      await db.prepare("DELETE FROM kv WHERE k = ?").bind(key).run();
+    },
+
+    async list({ prefix = "", limit = 1000, cursor } = {}) {
+      const { results } = await db.prepare(
+        "SELECT k FROM kv WHERE k >= ? AND k < ? AND k > ? " +
+        "AND (exp IS NULL OR exp > ?) ORDER BY k LIMIT ?"
+      ).bind(prefix, prefix + "\uffff", cursor || "", Date.now(), limit + 1).all();
+      const page = results.slice(0, limit);
+      const complete = results.length <= limit;
+      return {
+        keys: page.map((row) => ({ name: row.k })),
+        list_complete: complete,
+        cursor: complete ? undefined : page[page.length - 1].k
+      };
+    },
+
+    // Atomic lock: ek time par sirf ek scan.
+    async acquireLock(key, owner, ttlSeconds) {
+      const now = Date.now();
+      const result = await db.prepare(
+        "INSERT INTO kv (k, v, exp) VALUES (?, ?, ?) " +
+        "ON CONFLICT(k) DO UPDATE SET v = excluded.v, exp = excluded.exp " +
+        "WHERE kv.exp <= ?"
+      ).bind(key, owner, now + ttlSeconds * 1000, now).run();
+      return result.meta.changes === 1;
+    },
+
+    async cleanup() {
+      await db.prepare("DELETE FROM kv WHERE exp <= ?").bind(Date.now()).run();
+    }
+  };
+}
+
+async function withStorage(env) {
+  if (!env.DB) throw new Error("D1 binding DB is missing");
+  signalMode = SIGNAL_MODES[env.SIGNAL_MODE] || SIGNAL_MODES.balanced;
+
+  if (!schemaReady) {
+    await env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, exp INTEGER)"
+    ).run();
+    schemaReady = true;
+  }
+
+  return {
+    ...env,
+    LEGACY_KV: env.TRADING_STORAGE,
+    TRADING_STORAGE: createD1Store(env.DB),
+    candleCache: new Map()
+  };
+}
+
+// Purane KV se history aur active trades D1 mein copy (ek baar).
+async function migrateFromKV(env) {
+  if (!env.LEGACY_KV) return { status: "no_kv_binding" };
+
+  let copied = 0;
+  const keys = ["premium:paper:history"];
+  const active = await env.LEGACY_KV.list({ prefix: "premium:active:" });
+  keys.push(...active.keys.map((key) => key.name));
+
+  for (const key of keys) {
+    const value = await env.LEGACY_KV.get(key);
+    if (value === null || (await env.TRADING_STORAGE.get(key)) !== null) continue;
+    await env.TRADING_STORAGE.put(key, value, {
+      expirationTtl: 60 * 60 * 24 * 30
+    });
+    copied++;
+  }
+
+  return { status: "success", copied };
+}
 
 // ============================================
 // BASIC HELPERS
@@ -300,6 +401,13 @@ function candleArchiveKey(symbol) {
 }
 
 async function readCandleArchive(env, symbol) {
+  if (env.candleCache?.has(symbol)) return env.candleCache.get(symbol);
+  const bars = await loadCandleArchive(env, symbol);
+  env.candleCache?.set(symbol, bars);
+  return bars;
+}
+
+async function loadCandleArchive(env, symbol) {
   const raw = await env.TRADING_STORAGE.get(candleArchiveKey(symbol));
 
   if (!raw) return [];
@@ -319,15 +427,18 @@ async function collectOneMinuteHistory(env, symbol) {
     throw new Error(`Unsupported symbol: ${symbol}`);
   }
 
+  const oldBars = await readCandleArchive(env, symbol);
+  const last = oldBars[oldBars.length - 1]?.openTime || 0;
+  // Archive bhara aur taaza ho to sirf 30 candles lao.
+  const upToDate = oldBars.length >= 600 && Date.now() - last < 20 * 60000;
+
   const providerBars = await getRawCandles(
     symbol,
     "1m",
-    ARCHIVE_FETCH_LIMIT
+    upToDate ? 30 : MAX_PROVIDER_CANDLES
   );
 
   const newClosedBars = prepareClosedCandles(providerBars, "1m");
-  const oldBars = await readCandleArchive(env, symbol);
-
   const merged = new Map();
 
   for (const bar of oldBars) {
@@ -347,6 +458,7 @@ async function collectOneMinuteHistory(env, symbol) {
     JSON.stringify(archived),
     { expirationTtl: HISTORY_TTL_SECONDS }
   );
+  env.candleCache?.set(symbol, archived);
 
   const oldTimestamps = new Set(oldBars.map((bar) => bar.openTime));
   const newlyArchived = newClosedBars.filter(
@@ -469,14 +581,18 @@ async function getCandles(
     }
   }
 
-  // Refresh M1 archive. If provider fails, retain existing KV data.
-  try {
-    await collectOneMinuteHistory(env, symbol);
-  } catch (error) {
-    // Existing archive remains available.
-  }
+  // Archive purana ho tabhi refresh karo.
+  let oneMinuteBars = await readCandleArchive(env, symbol);
+  const newest = oneMinuteBars[oneMinuteBars.length - 1]?.openTime || 0;
 
-  const oneMinuteBars = await readCandleArchive(env, symbol);
+  if (Date.now() - newest > 120000) {
+    try {
+      await collectOneMinuteHistory(env, symbol);
+      oneMinuteBars = await readCandleArchive(env, symbol);
+    } catch (error) {
+      // Existing archive remains available.
+    }
+  }
 
   if (oneMinuteBars.length === 0) {
     throw new Error(
@@ -757,6 +873,14 @@ function validateQuote(quote, atr) {
 // CANDLE QUALITY
 // ============================================
 
+// SIGNAL_MODE variable: "balanced" (default) ya "strict"
+const SIGNAL_MODES = {
+  balanced: { body: 0.50, close: 0.65, buy: [50, 70], sell: [30, 50] },
+  strict: { body: 0.60, close: 0.75, buy: [52, 67], sell: [33, 48] }
+};
+
+let signalMode = SIGNAL_MODES.balanced;
+
 function getCandleQuality(analysis) {
   if (!analysis || analysis.status !== "success") {
     return { valid: false, reason: "ANALYSIS_NOT_READY" };
@@ -777,7 +901,7 @@ function getCandleQuality(analysis) {
     return { valid: false, reason: "NEUTRAL_CANDLE" };
   }
 
-  if (bodyRatio < MIN_BODY_RATIO) {
+  if (bodyRatio < signalMode.body) {
     return {
       valid: false,
       reason: "WEAK_CANDLE_BODY",
@@ -785,7 +909,7 @@ function getCandleQuality(analysis) {
     };
   }
 
-  if (direction === "BUY" && closePosition < 0.75) {
+  if (direction === "BUY" && closePosition < signalMode.close) {
     return {
       valid: false,
       reason: "BUY_CLOSE_NOT_STRONG",
@@ -793,7 +917,7 @@ function getCandleQuality(analysis) {
     };
   }
 
-  if (direction === "SELL" && closePosition > 0.25) {
+  if (direction === "SELL" && closePosition > 1 - signalMode.close) {
     return {
       valid: false,
       reason: "SELL_CLOSE_NOT_STRONG",
@@ -885,17 +1009,17 @@ function calculatePremiumScore(
 
   const rsi = analyses["3m"].rsi;
 
-  if (direction === "BUY" && rsi >= BUY_RSI_MIN && rsi <= BUY_RSI_MAX) {
+  if (direction === "BUY" && rsi >= signalMode.buy[0] && rsi <= signalMode.buy[1]) {
     score += 10;
     reasons.push("BUY_RSI_CONFIRMED");
   }
 
-  if (direction === "SELL" && rsi >= SELL_RSI_MIN && rsi <= SELL_RSI_MAX) {
+  if (direction === "SELL" && rsi >= signalMode.sell[0] && rsi <= signalMode.sell[1]) {
     score += 10;
     reasons.push("SELL_RSI_CONFIRMED");
   }
 
-  if (candleQuality.bodyRatio >= MIN_BODY_RATIO) {
+  if (candleQuality.bodyRatio >= signalMode.body) {
     score += 10;
     reasons.push("STRONG_ENTRY_CANDLE");
   }
@@ -1019,6 +1143,24 @@ async function analyzePremiumMarket(symbol, quote, env) {
       }
     }
 
+    // Purani candles par naya signal nahi.
+    const maxDelayMs = { "15m": 900000, "5m": 300000, "3m": 120000 };
+
+    for (const timeframe of timeframes) {
+      const item = analyses[timeframe];
+      const end = item.candleCloseTime ||
+        item.candleTime + intervalMilliseconds(timeframe);
+
+      if (Date.now() - end > maxDelayMs[timeframe]) {
+        return {
+          status: "NO_TRADE",
+          symbol,
+          reason: `${timeframe}_CANDLE_STALE`,
+          analysis: analyses
+        };
+      }
+    }
+
     const alignment = getAlignedDirection(analyses);
 
     if (!alignment.valid) {
@@ -1055,6 +1197,36 @@ async function analyzePremiumMarket(symbol, quote, env) {
         candleQuality,
         analysis: analyses
       };
+    }
+
+    const rsi = entryAnalysis.rsi;
+    const rsiOk = direction === "BUY"
+      ? rsi >= signalMode.buy[0] && rsi <= signalMode.buy[1]
+      : rsi >= signalMode.sell[0] && rsi <= signalMode.sell[1];
+
+    if (!rsiOk) {
+      return {
+        status: "NO_TRADE",
+        symbol,
+        reason: "RSI_OUT_OF_RANGE",
+        rsi,
+        analysis: analyses
+      };
+    }
+
+    // VWAP: BUY sirf upar, SELL sirf neeche.
+    const { latestClose, vwap, ema20, atr } = entryAnalysis;
+
+    if (
+      vwap !== null &&
+      (direction === "BUY" ? latestClose <= vwap : latestClose >= vwap)
+    ) {
+      return { status: "NO_TRADE", symbol, reason: "WRONG_SIDE_OF_VWAP", analysis: analyses };
+    }
+
+    // Bahut door bhaag chuke price ka peecha nahi.
+    if (Math.abs(latestClose - ema20) > MAX_EMA_DISTANCE_ATR * atr) {
+      return { status: "NO_TRADE", symbol, reason: "OVEREXTENDED", analysis: analyses };
     }
 
     const scoreResult = calculatePremiumScore(
@@ -1173,6 +1345,7 @@ function createPaperSetup(signal) {
     target1: signal.plan.target1,
     target2: signal.plan.target2,
     atr: signal.plan.atr,
+    spread: signal.quoteCheck.spread,
     riskDistance: signal.plan.riskDistance,
     status: "ACTIVE",
     tp1Hit: false,
@@ -1187,46 +1360,46 @@ function createPaperSetup(signal) {
 
 // ============================================
 // PAPER SETUP CLOSE
+// TP1 par 50% book, baaki 50% ka SL entry par.
 // ============================================
+
+function calculateR(setup, exitPrice) {
+  const risk = setup.riskDistance || Math.abs(setup.entry - setup.stopLoss);
+  const side = setup.direction === "BUY" ? 1 : -1;
+  const exitR = (exitPrice - setup.entry) * side / risk;
+  const tp1R = (setup.target1 - setup.entry) * side / risk;
+  const total = setup.tp1Hit ? 0.5 * tp1R + 0.5 * exitR : exitR;
+  return Number(total.toFixed(2));
+}
 
 async function closePaperSetup(env, setup, result, exitPrice, reason) {
   const now = new Date().toISOString();
+  const rMultiple = calculateR(setup, exitPrice);
 
   const closed = {
     ...setup,
     status: "CLOSED",
-    result,
+    result: result ||
+      (rMultiple > 0 ? "WIN" : rMultiple < 0 ? "LOSS" : "BREAKEVEN"),
+    rMultiple,
     exitPrice,
     closeReason: reason,
     updatedAt: now,
     closedAt: now
   };
 
+  const history = await getPaperHistory(env);
+  if (!history.some((item) => item.id === closed.id)) {
+    await addPaperHistory(env, closed);
+  }
   await deleteActiveSetup(env, setup.symbol);
-  await addPaperHistory(env, closed);
 
   return closed;
 }
 
 // ============================================
-// TP1 RECORDING
-// ============================================
-
-async function recordTP1(env, setup, currentPrice) {
-  const updated = {
-    ...setup,
-    tp1Hit: true,
-    tp1HitAt: new Date().toISOString(),
-    tp1Price: currentPrice,
-    updatedAt: new Date().toISOString()
-  };
-
-  await saveActiveSetup(env, updated);
-  return updated;
-}
-
-// ============================================
 // PAPER SETUP MONITORING
+// Har 1m candle ka high/low + live quote.
 // ============================================
 
 async function checkPaperSetup(env, setup, quote) {
@@ -1234,64 +1407,82 @@ async function checkPaperSetup(env, setup, quote) {
     return { action: "NONE", setup };
   }
 
+  const isBuy = setup.direction === "BUY";
+  const createdAt = Date.parse(setup.createdAt);
+  const expiresAt = createdAt + MAX_SETUP_AGE_MINUTES * 60000;
+  const state = { ...setup };
+  let tp1Now = false;
+
+  // Ek price range check karta hai. SL hamesha pehle (conservative).
+  const evaluate = (open, high, low) => {
+    const stop = state.tp1Hit ? state.entry : state.stopLoss;
+
+    if (isBuy ? low <= stop : high >= stop) {
+      return {
+        price: isBuy ? Math.min(open, stop) : Math.max(open, stop),
+        reason: state.tp1Hit ? "BREAKEVEN_AFTER_TP1" : "STOP_LOSS"
+      };
+    }
+
+    if (!state.tp1Hit && (isBuy ? high >= state.target1 : low <= state.target1)) {
+      state.tp1Hit = true;
+      state.tp1HitAt = new Date().toISOString();
+      tp1Now = true;
+    }
+
+    if (isBuy ? high >= state.target2 : low <= state.target2) {
+      return { price: state.target2, reason: "TARGET_2" };
+    }
+
+    return null;
+  };
+
+  const finish = async (price, reason, result = null) => ({
+    action: "CLOSED",
+    tp1Now,
+    setup: await closePaperSetup(env, state, result, price, reason)
+  });
+
+  // Candle price ko bid maana hai; SELL exit ke liye spread jodte hain.
+  const spread = isBuy ? 0 : (setup.spread || 0);
+  const bars = (await readCandleArchive(env, setup.symbol)).filter((bar) =>
+    bar.openTime >= createdAt &&
+    bar.openTime < expiresAt &&
+    bar.openTime > (setup.lastBarTime || 0)
+  );
+
+  for (const bar of bars) {
+    const hit = evaluate(bar.open + spread, bar.high + spread, bar.low + spread);
+    state.lastBarTime = bar.openTime;
+    state.lastPrice = bar.close + spread;
+    if (hit) return finish(hit.price, hit.reason);
+  }
+
   const freshness = validateQuoteFreshness(quote);
+  const price = freshness.valid ? (isBuy ? quote.bid : quote.ask) : null;
 
-  if (!freshness.valid) {
-    return { action: "WAIT", reason: freshness.reason, setup };
-  }
-
-  const currentPrice = setup.direction === "BUY"
-    ? quote.bid
-    : quote.ask;
-
-  const ageMinutes =
-    (Date.now() - Date.parse(setup.createdAt)) / 60000;
-
-  if (ageMinutes >= MAX_SETUP_AGE_MINUTES) {
-    const closed = await closePaperSetup(
-      env, setup, "EXPIRED", currentPrice, "MAX_SETUP_AGE"
+  // Expiry quote stale hone par bhi chalegi.
+  if (Date.now() >= expiresAt) {
+    return finish(
+      price ?? state.lastPrice ?? state.entry, "MAX_SETUP_AGE", "EXPIRED"
     );
-
-    return { action: "CLOSED", result: "EXPIRED", setup: closed };
   }
 
-  // Stop-loss first.
-  if (
-    (setup.direction === "BUY" && currentPrice <= setup.stopLoss) ||
-    (setup.direction === "SELL" && currentPrice >= setup.stopLoss)
-  ) {
-    const closed = await closePaperSetup(
-      env, setup, "LOSS", currentPrice, "STOP_LOSS"
-    );
-
-    return { action: "CLOSED", result: "LOSS", setup: closed };
+  if (price !== null) {
+    state.lastPrice = price;
+    const hit = evaluate(price, price, price);
+    if (hit) return finish(hit.price, hit.reason);
   }
 
-  // Target 2.
-  if (
-    (setup.direction === "BUY" && currentPrice >= setup.target2) ||
-    (setup.direction === "SELL" && currentPrice <= setup.target2)
-  ) {
-    const closed = await closePaperSetup(
-      env, setup, "WIN", currentPrice, "TARGET_2"
-    );
+  state.updatedAt = new Date().toISOString();
+  await saveActiveSetup(env, state);
 
-    return { action: "CLOSED", result: "WIN", setup: closed };
-  }
-
-  // Target 1.
-  if (
-    !setup.tp1Hit &&
-    (
-      (setup.direction === "BUY" && currentPrice >= setup.target1) ||
-      (setup.direction === "SELL" && currentPrice <= setup.target1)
-    )
-  ) {
-    const updated = await recordTP1(env, setup, currentPrice);
-    return { action: "TP1", setup: updated };
-  }
-
-  return { action: "WAIT", setup };
+  return {
+    action: tp1Now ? "TP1" : "WAIT",
+    tp1Now,
+    reason: freshness.valid ? null : freshness.reason,
+    setup: state
+  };
 }
 
 // ============================================
@@ -1310,6 +1501,8 @@ async function getPaperSummary(env) {
   const losses = completed.filter((item) => item.result === "LOSS").length;
   const expired = completed.filter((item) => item.result === "EXPIRED").length;
 
+  const rated = completed.filter((item) => Number.isFinite(item.rMultiple));
+  const totalR = rated.reduce((sum, item) => sum + item.rMultiple, 0);
   const base = wins + losses;
   const winRate = base > 0
     ? Number((wins / base * 100).toFixed(2))
@@ -1323,6 +1516,8 @@ async function getPaperSummary(env) {
     losses,
     expired,
     winRate,
+    totalR: Number(totalR.toFixed(2)),
+    averageR: rated.length ? Number((totalR / rated.length).toFixed(2)) : 0,
     note: "Paper results are simulated monitoring outcomes, not guaranteed live trading results."
   };
 }
@@ -1335,10 +1530,10 @@ const TELEGRAM_QUEUE_PREFIX = "telegram:queue:";
 const TELEGRAM_QUEUE_TTL_SECONDS = 60 * 60 * 24 * 7;
 
 const TELEGRAM_MAX_ATTEMPTS = 5;
-const TELEGRAM_BATCH_LIMIT = 100;
+const TELEGRAM_BATCH_LIMIT = 5;
 
 const SCAN_LOCK_KEY = "premium:scan:lock";
-const SCAN_LOCK_TTL_SECONDS = 60;
+const SCAN_LOCK_TTL_SECONDS = 120;
 const LAST_SCAN_KEY = "premium:last_scan";
 
 // ============================================
@@ -1404,6 +1599,10 @@ async function fetchJsonTelegram(url, payload) {
 // TELEGRAM MESSAGE FORMATTING
 // ============================================
 
+function formatPrice(value) {
+  return Number.isFinite(value) ? value.toFixed(2) : "N/A";
+}
+
 function formatPremiumAlert(setup) {
   const emoji = setup.direction === "BUY" ? "🟢" : "🔴";
 
@@ -1411,10 +1610,10 @@ function formatPremiumAlert(setup) {
     "<b>TRADING AUTOMATION</b>   |   <code>A+ SIGNAL</code>",
     `${emoji} <b>${setup.direction} — ${setup.symbol}</b>`,
     "",
-    `Entry:        <code>${setup.entry}</code>`,
-    `Stop Loss:    <code>${setup.stopLoss}</code>`,
-    `Target 1:     <code>${setup.target1}</code>`,
-    `Target 2:     <code>${setup.target2}</code>`,
+    `Entry:        <code>${formatPrice(setup.entry)}</code>`,
+    `Stop Loss:    <code>${formatPrice(setup.stopLoss)}</code>`,
+    `Target 1:     <code>${formatPrice(setup.target1)}</code>`,
+    `Target 2:     <code>${formatPrice(setup.target2)}</code>`,
     `Risk/Reward:  <b>1:2</b> (TP1: 1:1.5)`,
     `Score:        <b>${setup.score}/100</b>`,
     "",
@@ -1429,9 +1628,9 @@ function formatOutcomeAlert(setup, action) {
       "🎯 <b>TARGET 1 HIT</b>",
       "",
       `${setup.symbol} — ${setup.direction}`,
-      `Entry: <code>${setup.entry}</code>`,
-      `Target 1: <code>${setup.target1}</code>`,
-      "Paper setup remains active for Target 2 or Stop Loss.",
+      `Entry: <code>${formatPrice(setup.entry)}</code>`,
+      `Target 1: <code>${formatPrice(setup.target1)}</code>`,
+      "50% book. Baaki 50% ka Stop Loss ab Entry par.",
       "🧪 Paper monitoring only."
     ].join("\n");
   }
@@ -1446,13 +1645,13 @@ function formatOutcomeAlert(setup, action) {
     `${emoji} <b>PAPER SETUP CLOSED</b>`,
     "",
     `${setup.symbol} — ${setup.direction}`,
-    `Result: <b>${setup.result}</b>`,
+    `Result: <b>${setup.result}</b> (${setup.rMultiple}R)`,
     `Reason: ${setup.closeReason || "N/A"}`,
-    `Entry: <code>${setup.entry}</code>`,
-    `Exit: <code>${setup.exitPrice}</code>`,
-    `Stop Loss: <code>${setup.stopLoss}</code>`,
-    `Target 1: <code>${setup.target1}</code>`,
-    `Target 2: <code>${setup.target2}</code>`,
+    `Entry: <code>${formatPrice(setup.entry)}</code>`,
+    `Exit: <code>${formatPrice(setup.exitPrice)}</code>`,
+    `Stop Loss: <code>${formatPrice(setup.stopLoss)}</code>`,
+    `Target 1: <code>${formatPrice(setup.target1)}</code>`,
+    `Target 2: <code>${formatPrice(setup.target2)}</code>`,
     "",
     "🧪 Paper monitoring only."
   ].join("\n");
@@ -1639,6 +1838,143 @@ async function recoverPendingSignalAlert(env, setup) {
 }
 
 // ============================================
+// RISK + TIME + NEWS FILTER (IST)
+// ============================================
+
+// Sabse liquid ghante, New York time mein (DST apne aap).
+// SESSION_FILTER = "off" se band kar sakte hain.
+const SESSIONS = {
+  BTCUSD: ["08:00", "17:00"],
+  XAUUSD: ["03:00", "12:00"],
+  USTEC: ["09:35", "15:30"],
+  US30: ["09:35", "15:30"]
+};
+const newYorkClock = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "America/New_York",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23"
+});
+
+function inSession(env, symbol, now = Date.now()) {
+  if (env.SESSION_FILTER === "off") return true;
+  const time = newYorkClock.format(now);
+  const [start, end] = SESSIONS[symbol];
+  return time >= start && time < end;
+}
+
+const LOSS_COOLDOWN_MINUTES = 30;
+const MAX_EMA_DISTANCE_ATR = 2;
+
+const MAX_DAILY_LOSS_R = 3;
+const MAX_LOSS_STREAK = 3;
+const NEWS_WINDOW_MINUTES = 30;
+
+function istDay(value) {
+  return new Date(new Date(value).getTime() + 19800000)
+    .toISOString().slice(0, 10);
+}
+
+// Optional variables:
+// NO_TRADE_HOURS = "2,3,4"   (IST ke ghante)
+// NEWS_TIMES = "2027-01-08 19:00, 2027-01-13 19:00"   (IST)
+async function getBlockReason(env, symbol) {
+  const now = Date.now();
+  const hour = new Date(now + 19800000).getUTCHours();
+  const blocked = String(env.NO_TRADE_HOURS || "")
+    .split(",").filter((item) => item.trim() !== "").map(Number);
+
+  if (blocked.includes(hour)) return "BLOCKED_HOUR";
+
+  for (const item of String(env.NEWS_TIMES || "").split(",")) {
+    const time = Date.parse(item.trim().replace(" ", "T") + ":00+05:30");
+    if (Math.abs(now - time) <= NEWS_WINDOW_MINUTES * 60000) {
+      return "NEWS_WINDOW";
+    }
+  }
+
+  const history = await getPaperHistory(env);
+
+  // Loss ke turant baad usi market mein dobara entry nahi.
+  const lastTrade = history.find((item) => item.symbol === symbol);
+  if (
+    lastTrade && lastTrade.rMultiple < 0 &&
+    now - Date.parse(lastTrade.closedAt) < LOSS_COOLDOWN_MINUTES * 60000
+  ) {
+    return "LOSS_COOLDOWN";
+  }
+
+  const today = history.filter(
+    (item) => item.closedAt && istDay(item.closedAt) === istDay(now)
+  );
+
+  const totalR = today.reduce((sum, item) => sum + (item.rMultiple || 0), 0);
+  if (totalR <= -MAX_DAILY_LOSS_R) return "DAILY_LOSS_LIMIT";
+
+  // History mein sabse naya trade pehle hota hai.
+  const recent = today.slice(0, MAX_LOSS_STREAK);
+  if (
+    recent.length === MAX_LOSS_STREAK &&
+    recent.every((item) => item.rMultiple < 0)
+  ) {
+    return "LOSS_STREAK_PAUSE";
+  }
+
+  return null;
+}
+
+// ============================================
+// DASHBOARD
+// ============================================
+
+async function dashboardPage(env) {
+  const summary = await getPaperSummary(env);
+  const history = await getPaperHistory(env);
+  const active = await getAllActiveSetups(env);
+  const block = await getBlockReason(env);
+  const scan = await getPremiumScanStatus(env);
+
+  const table = (head, rows) =>
+    `<table><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr>` +
+    rows.map((row) =>
+      `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`
+    ).join("") + "</table>";
+
+  const byMarket = MARKETS.map((symbol) => {
+    const items = history.filter((item) => item.symbol === symbol);
+    const total = items.reduce((sum, item) => sum + (item.rMultiple || 0), 0);
+    return [symbol, items.length, total.toFixed(2)];
+  });
+
+  // Drawdown: peak se sabse badi giravat (R mein).
+  let equity = 0, peak = 0, drawdown = 0;
+  for (const item of [...history].reverse()) {
+    equity += item.rMultiple || 0;
+    peak = Math.max(peak, equity);
+    drawdown = Math.max(drawdown, peak - equity);
+  }
+
+  const html = `<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="60">
+<title>Paper Dashboard</title>
+<style>body{font-family:sans-serif;margin:16px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #999;padding:4px;font-size:13px}</style>
+<h2>Paper Dashboard</h2>
+<p>Signals: <b>${block || "ON"}</b><br>Last scan: ${scan.completedAt || scan.time || "-"}</p>
+<p>Trades: ${summary.totalClosed} | Win rate: ${summary.winRate}% | Total: ${summary.totalR}R | Max drawdown: ${drawdown.toFixed(2)}R</p>
+<h3>Market wise</h3>${table(["Market", "Trades", "R"], byMarket)}
+<h3>Active</h3>${table(["Market", "Side", "Entry"], active.map((s) => [s.symbol, s.direction, formatPrice(s.entry)]))}
+<h3>Last 20</h3>${table(["Market", "Side", "Result", "R"], history.slice(0, 20).map((s) => [s.symbol, s.direction, s.result, s.rMultiple ?? "-"]))}`;
+
+  return new Response(html, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
+// ============================================
 // PROCESS ONE MARKET
 // ============================================
 
@@ -1654,11 +1990,11 @@ async function processPremiumMarket(env, symbol, quote) {
 
       const outcome = await checkPaperSetup(env, activeSetup, quote);
 
-      if (outcome.action === "TP1") {
+      if (outcome.tp1Now) {
         await enqueueTelegram(
           env,
           formatOutcomeAlert(outcome.setup, "TP1"),
-          `tp1-${outcome.setup.id}`
+          `outcome-${outcome.setup.id}-1`
         );
       }
 
@@ -1666,7 +2002,7 @@ async function processPremiumMarket(env, symbol, quote) {
         await enqueueTelegram(
           env,
           formatOutcomeAlert(outcome.setup, "CLOSED"),
-          `closed-${outcome.setup.id}`
+          `outcome-${outcome.setup.id}-2`
         );
       }
 
@@ -1676,6 +2012,14 @@ async function processPremiumMarket(env, symbol, quote) {
         action: outcome.action,
         reason: outcome.reason || null
       };
+    }
+
+    const blockReason = !inSession(env, symbol)
+      ? "OUTSIDE_SESSION"
+      : await getBlockReason(env, symbol);
+
+    if (blockReason) {
+      return { symbol, status: "NO_TRADE", reason: blockReason };
     }
 
     const signal = await analyzePremiumMarket(symbol, quote, env);
@@ -1879,14 +2223,25 @@ function isAdminAuthorized(request, env) {
   if (!secret) return false;
 
   const authorization = request.headers.get("Authorization") || "";
-  return authorization === `Bearer ${secret}`;
+  if (authorization === `Bearer ${secret}`) return true;
+
+  // Browser login: username kuch bhi, password = ADMIN_SECRET.
+  if (authorization.startsWith("Basic ")) {
+    try {
+      const decoded = atob(authorization.slice(6));
+      return decoded.slice(decoded.indexOf(":") + 1) === secret;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
 }
 
 function unauthorizedResponse() {
-  return json({
-    status: "error",
-    message: "Unauthorized"
-  }, 401);
+  const response = json({ status: "error", message: "Unauthorized" }, 401);
+  response.headers.set("WWW-Authenticate", 'Basic realm="Trading"');
+  return response;
 }
 
 // ============================================
@@ -1897,20 +2252,13 @@ async function runLockedPremiumScan(env) {
   const lockId = crypto.randomUUID();
 
   try {
-    const existing = await env.TRADING_STORAGE.get(SCAN_LOCK_KEY);
-
-    if (existing) {
-      return {
-        status: "skipped",
-        reason: "SCAN_ALREADY_RUNNING"
-      };
-    }
-
-    await env.TRADING_STORAGE.put(
-      SCAN_LOCK_KEY,
-      lockId,
-      { expirationTtl: SCAN_LOCK_TTL_SECONDS }
+    const locked = await env.TRADING_STORAGE.acquireLock(
+      SCAN_LOCK_KEY, lockId, SCAN_LOCK_TTL_SECONDS
     );
+
+    if (!locked) {
+      return { status: "skipped", reason: "SCAN_ALREADY_RUNNING" };
+    }
 
     return await runPremiumScan(env);
   } finally {
@@ -1930,6 +2278,24 @@ async function handleRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
+
+  const protectedRoutes = [
+    "/candles", "/analysis", "/scan", "/scan-status", "/active",
+    "/paper-summary", "/history", "/test-telegram",
+    "/telegram-queue", "/candle-history", "/migrate", "/dashboard"
+  ];
+
+  if (protectedRoutes.includes(path) && !isAdminAuthorized(request, env)) {
+    return unauthorizedResponse();
+  }
+
+  if (path === "/dashboard" && method === "GET") {
+    return dashboardPage(env);
+  }
+
+  if (path === "/migrate" && method === "GET") {
+    return json(await migrateFromKV(env));
+  }
 
   // PUBLIC ROUTES
 
@@ -2066,23 +2432,6 @@ async function handleRequest(request, env) {
 
   // PROTECTED ROUTES
 
-  const protectedRoutes = [
-    "/scan",
-    "/scan-status",
-    "/active",
-    "/paper-summary",
-    "/history",
-    "/test-telegram",
-    "/telegram-queue",
-    "/candle-history"
-  ];
-
-  if (protectedRoutes.includes(path)) {
-    if (!isAdminAuthorized(request, env)) {
-      return unauthorizedResponse();
-    }
-  }
-
   if (path === "/scan" && method === "POST") {
     try {
       return json(await runLockedPremiumScan(env));
@@ -2215,7 +2564,7 @@ async function handleRequest(request, env) {
 export default {
   async fetch(request, env, ctx) {
     try {
-      return await handleRequest(request, env);
+      return await handleRequest(request, await withStorage(env));
     } catch (error) {
       return json({
         status: "error",
@@ -2225,20 +2574,27 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      runLockedPremiumScan(env).catch(async (error) => {
-        const failure = {
-          status: "error",
-          message: error.message,
-          time: new Date().toISOString()
-        };
+    ctx.waitUntil((async () => {
+      const store = await withStorage(env);
 
-        await env.TRADING_STORAGE.put(
+      try {
+        await runLockedPremiumScan(store);
+
+        // Ghante mein ek baar expired data saaf.
+        if (new Date().getUTCMinutes() === 0) {
+          await store.TRADING_STORAGE.cleanup();
+        }
+      } catch (error) {
+        await store.TRADING_STORAGE.put(
           LAST_SCAN_KEY,
-          JSON.stringify(failure),
+          JSON.stringify({
+            status: "error",
+            message: error.message,
+            time: new Date().toISOString()
+          }),
           { expirationTtl: 60 * 60 * 24 * 7 }
         );
-      })
-    );
+      }
+    })());
   }
 };
