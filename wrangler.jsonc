@@ -4,6 +4,9 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-22",
   "keep_vars": true,
+  "observability": {
+    "enabled": true
+  },
   "triggers": {
     "crons": ["* * * * *"]
   },
@@ -11,6 +14,13 @@
     {
       "binding": "TRADING_STORAGE",
       "id": "b155b7a94dc64f5f94b9218b66d5081e"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "trading-db",
+      "database_id": "5540fa3d-557a-4a74-b654-f86f39ea6cbf"
     }
   ]
 }
