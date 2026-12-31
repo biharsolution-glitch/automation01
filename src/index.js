@@ -80,6 +80,13 @@ function createD1Store(db) {
       return result.meta.changes === 1;
     },
 
+    async getPrefix(prefix) {
+      const { results } = await db.prepare(
+        "SELECT k, v FROM kv WHERE k >= ? AND k < ? AND (exp IS NULL OR exp > ?)"
+      ).bind(prefix, prefix + "\uffff", Date.now()).all();
+      return new Map(results.map((row) => [row.k, row.v]));
+    },
+
     async cleanup() {
       await db.prepare("DELETE FROM kv WHERE exp <= ?").bind(Date.now()).run();
     }
@@ -101,7 +108,9 @@ async function withStorage(env) {
     ...env,
     LEGACY_KV: env.TRADING_STORAGE,
     TRADING_STORAGE: createD1Store(env.DB),
-    candleCache: new Map()
+    candleCache: new Map(),
+    providerCache: new Map(),
+    historyCache: {}
   };
 }
 
@@ -567,11 +576,17 @@ async function getCandles(
   // Native 5m/15m: try BiQuote first.
   if (timeframe === "5m" || timeframe === "15m") {
     try {
-      const providerBars = await getRawCandles(
-        symbol,
-        timeframe,
-        Math.min(safeLimit, MAX_PROVIDER_CANDLES)
-      );
+      // 15m ke 400 candle SMC ke 1H trend ke liye.
+      const size = timeframe === "15m" && smcEnabled(env, "SMC")
+        ? 400
+        : Math.min(safeLimit, MAX_PROVIDER_CANDLES);
+      const key = `${symbol}:${timeframe}:${size}`;
+      let providerBars = env.providerCache?.get(key);
+
+      if (!providerBars) {
+        providerBars = await getRawCandles(symbol, timeframe, size);
+        env.providerCache?.set(key, providerBars);
+      }
 
       const closed = prepareClosedCandles(providerBars, timeframe);
 
@@ -1279,27 +1294,39 @@ async function analyzePremiumMarket(symbol, quote, env) {
 // KV STORAGE HELPERS
 // ============================================
 
-async function getActiveSetup(env, symbol) {
-  const value = await env.TRADING_STORAGE.get(
-    `${ACTIVE_SETUP_PREFIX}${symbol}`
-  );
+function activeSetupKey(symbol, strategy) {
+  return `${ACTIVE_SETUP_PREFIX}${symbol}${strategy === "SMC" ? ":SMC" : ""}`;
+}
 
+async function getActiveSetup(env, symbol, strategy) {
+  const key = activeSetupKey(symbol, strategy);
+  const value = env.activeCache
+    ? env.activeCache.get(key)
+    : await env.TRADING_STORAGE.get(key);
   return value ? JSON.parse(value) : null;
 }
 
 async function saveActiveSetup(env, setup) {
   await env.TRADING_STORAGE.put(
-    `${ACTIVE_SETUP_PREFIX}${setup.symbol}`,
+    activeSetupKey(setup.symbol, setup.strategy),
     JSON.stringify(setup),
     { expirationTtl: ACTIVE_SETUP_TTL_SECONDS }
   );
 }
 
-async function deleteActiveSetup(env, symbol) {
-  await env.TRADING_STORAGE.delete(`${ACTIVE_SETUP_PREFIX}${symbol}`);
+async function deleteActiveSetup(env, symbol, strategy) {
+  await env.TRADING_STORAGE.delete(activeSetupKey(symbol, strategy));
 }
 
 async function getPaperHistory(env) {
+  if (!env.historyCache) return loadPaperHistory(env);
+  if (!env.historyCache.items) {
+    env.historyCache.items = await loadPaperHistory(env);
+  }
+  return [...env.historyCache.items];
+}
+
+async function loadPaperHistory(env) {
   const value = await env.TRADING_STORAGE.get(PAPER_HISTORY_KEY);
 
   if (!value) return [];
@@ -1323,6 +1350,7 @@ async function addPaperHistory(env, item) {
     JSON.stringify(trimmed),
     { expirationTtl: HISTORY_TTL_SECONDS }
   );
+  if (env.historyCache) env.historyCache.items = trimmed;
 
   return trimmed;
 }
@@ -1392,7 +1420,7 @@ async function closePaperSetup(env, setup, result, exitPrice, reason) {
   if (!history.some((item) => item.id === closed.id)) {
     await addPaperHistory(env, closed);
   }
-  await deleteActiveSetup(env, setup.symbol);
+  await deleteActiveSetup(env, setup.symbol, setup.strategy);
 
   return closed;
 }
@@ -1409,7 +1437,7 @@ async function checkPaperSetup(env, setup, quote) {
 
   const isBuy = setup.direction === "BUY";
   const createdAt = Date.parse(setup.createdAt);
-  const expiresAt = createdAt + MAX_SETUP_AGE_MINUTES * 60000;
+  const expiresAt = createdAt + (setup.maxAgeMinutes || MAX_SETUP_AGE_MINUTES) * 60000;
   const state = { ...setup };
   let tp1Now = false;
 
@@ -1474,8 +1502,10 @@ async function checkPaperSetup(env, setup, quote) {
     if (hit) return finish(hit.price, hit.reason);
   }
 
-  state.updatedAt = new Date().toISOString();
-  await saveActiveSetup(env, state);
+  if (tp1Now || Date.now() - Date.parse(setup.updatedAt || setup.createdAt) > 600000) {
+    state.updatedAt = new Date().toISOString();
+    await saveActiveSetup(env, state);
+  }
 
   return {
     action: tp1Now ? "TP1" : "WAIT",
@@ -1822,7 +1852,7 @@ async function recoverPendingSignalAlert(env, setup) {
   // Stable queue ID prevents a second queue entry on retry.
   await enqueueTelegram(
     env,
-    formatPremiumAlert(setup),
+    setup.strategy === "SMC" ? formatSmcAlert(setup) : formatPremiumAlert(setup),
     `signal-${setup.id}`
   );
 
@@ -1878,7 +1908,7 @@ function istDay(value) {
 // Optional variables:
 // NO_TRADE_HOURS = "2,3,4"   (IST ke ghante)
 // NEWS_TIMES = "2027-01-08 19:00, 2027-01-13 19:00"   (IST)
-async function getBlockReason(env, symbol) {
+async function getBlockReason(env, symbol, strategy = "A") {
   const now = Date.now();
   const hour = new Date(now + 19800000).getUTCHours();
   const blocked = String(env.NO_TRADE_HOURS || "")
@@ -1893,7 +1923,8 @@ async function getBlockReason(env, symbol) {
     }
   }
 
-  const history = await getPaperHistory(env);
+  const history = (await getPaperHistory(env))
+    .filter((item) => (item.strategy || "A") === strategy);
 
   // Loss ke turant baad usi market mein dobara entry nahi.
   const lastTrade = history.find((item) => item.symbol === symbol);
@@ -1932,6 +1963,7 @@ async function dashboardPage(env) {
   const history = await getPaperHistory(env);
   const active = await getAllActiveSetups(env);
   const block = await getBlockReason(env);
+  const blockB = await getBlockReason(env, undefined, "SMC");
   const scan = await getPremiumScanStatus(env);
 
   const table = (head, rows) =>
@@ -1960,11 +1992,12 @@ async function dashboardPage(env) {
 <title>Paper Dashboard</title>
 <style>body{font-family:sans-serif;margin:16px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #999;padding:4px;font-size:13px}</style>
 <h2>Paper Dashboard</h2>
-<p>Signals: <b>${block || "ON"}</b><br>Last scan: ${scan.completedAt || scan.time || "-"}</p>
+<p>Signals A: <b>${block || "ON"}</b> | B: <b>${blockB || "ON"}</b><br>Last scan: ${scan.completedAt || scan.time || "-"}</p>
 <p>Trades: ${summary.totalClosed} | Win rate: ${summary.winRate}% | Total: ${summary.totalR}R | Max drawdown: ${drawdown.toFixed(2)}R</p>
+<h3>A vs B (sirf R wale naye trades)</h3>${table(["Setup", "Trades", "Win", "R", "Drawdown"], [strategyStats(history, "A"), strategyStats(history, "SMC")])}
 <h3>Market wise</h3>${table(["Market", "Trades", "R"], byMarket)}
-<h3>Active</h3>${table(["Market", "Side", "Entry"], active.map((s) => [s.symbol, s.direction, formatPrice(s.entry)]))}
-<h3>Last 20</h3>${table(["Market", "Side", "Result", "R"], history.slice(0, 20).map((s) => [s.symbol, s.direction, s.result, s.rMultiple ?? "-"]))}`;
+<h3>Active</h3>${table(["Market", "Side", "Entry"], active.map((s) => [`${s.symbol} ${s.strategy || "A"}`, s.direction, formatPrice(s.entry)]))}
+<h3>Last 20</h3>${table(["Market", "Side", "Result", "R"], history.slice(0, 20).map((s) => [`${s.symbol} ${s.strategy || "A"}`, s.direction, s.result, s.rMultiple ?? "-"]))}`;
 
   return new Response(html, {
     headers: {
@@ -1972,6 +2005,387 @@ async function dashboardPage(env) {
       "Cache-Control": "no-store"
     }
   });
+}
+
+// ============================================
+// SETUP B: SMC (Smart Money Concepts)
+// 1H bias > 5m liquidity sweep > BOS > Order Block
+// retest > 1m CISD. Sirf closed candles.
+// ============================================
+
+const SMC_MIN_SCORE = 90;
+const SMC_MIN_RR = 3;
+const SMC_MAX_RR = 6;
+const SMC_MAX_AGE_MINUTES = 480;
+
+function smcEnabled(env, strategy) {
+  const mode = String(env.STRATEGY || "both").toUpperCase();
+  return mode === "BOTH" || mode === strategy;
+}
+
+// SELL ko BUY jaisa dekhne ke liye chart ulta karte hain.
+function flipBars(bars) {
+  return bars.map((bar) => ({
+    openTime: bar.openTime,
+    open: -bar.open,
+    high: -bar.low,
+    low: -bar.high,
+    close: -bar.close
+  }));
+}
+
+function toHourly(bars) {
+  const hours = new Map();
+
+  for (const bar of bars) {
+    const key = Math.floor(bar.openTime / 3600000) * 3600000;
+    if (!hours.has(key)) hours.set(key, []);
+    hours.get(key).push(bar);
+  }
+
+  return [...hours.entries()]
+    .filter(([, group]) => group.length === 4)
+    .map(([openTime, group]) => ({
+      openTime,
+      open: group[0].open,
+      high: Math.max(...group.map((bar) => bar.high)),
+      low: Math.min(...group.map((bar) => bar.low)),
+      close: group[3].close
+    }));
+}
+
+// Swing tabhi pakka jab dono taraf 2 candle ban chuki hon (no repaint).
+function findSwings(bars) {
+  const highs = [];
+  const lows = [];
+
+  for (let i = 2; i < bars.length - 2; i++) {
+    const left = [bars[i - 2], bars[i - 1]];
+    const right = [bars[i + 1], bars[i + 2]];
+    const { high, low } = bars[i];
+
+    if (left.every((bar) => high > bar.high) && right.every((bar) => high >= bar.high)) {
+      highs.push({ index: i, price: high });
+    }
+    if (left.every((bar) => low < bar.low) && right.every((bar) => low <= bar.low)) {
+      lows.push({ index: i, price: low });
+    }
+  }
+
+  return { highs, lows };
+}
+
+// Aakhri structure break candle CLOSE se: UP ya DOWN.
+function structureBias(bars) {
+  const { highs, lows } = findSwings(bars);
+  let h = 0, l = 0, high = null, low = null, bias = null;
+
+  for (let i = 0; i < bars.length; i++) {
+    while (h < highs.length && highs[h].index + 2 < i) high = highs[h++].price;
+    while (l < lows.length && lows[l].index + 2 < i) low = lows[l++].price;
+    if (high !== null && bars[i].close > high) bias = "UP";
+    if (low !== null && bars[i].close < low) bias = "DOWN";
+  }
+
+  return bias;
+}
+
+function bodyRatio(bar) {
+  return Math.abs(bar.close - bar.open) / Math.max(bar.high - bar.low, 1e-9);
+}
+
+// Hamesha BUY ki nazar se. SELL ke liye flipped data aata hai.
+function detectLongSetup(h1, m5, m1, quote) {
+  if (structureBias(h1) !== "UP") return { stage: 1, reason: "HTF_NOT_ALIGNED" };
+
+  const swings = findSwings(m5);
+  const atr = calculateATR(m5.slice(-60));
+  const spread = quote.ask - quote.bid;
+  let best = { stage: 2, reason: "NO_LIQUIDITY_SWEEP" };
+  const fail = (stage, reason) => {
+    if (stage > best.stage) best = { stage, reason };
+  };
+
+  for (let s = m5.length - 2; s >= Math.max(5, m5.length - 48); s--) {
+    const swept = swings.lows.filter((p) => p.index + 2 < s).pop();
+    if (!swept || !(m5[s].low < swept.price && m5[s].close > swept.price)) continue;
+    if (m5.slice(swept.index + 1, s).some((bar) => bar.close < swept.price)) continue;
+
+    const ref = swings.highs
+      .filter((p) => p.index + 2 < s && p.price > m5[s].close).pop();
+    if (!ref) continue;
+
+    let b = -1;
+    for (let i = s + 1; i <= Math.min(s + 12, m5.length - 1); i++) {
+      if (m5[i].close > ref.price && bodyRatio(m5[i]) >= 0.5) { b = i; break; }
+    }
+    if (b < 0) { fail(3, "NO_BOS"); continue; }
+
+    let o = -1;
+    for (let i = b - 1; i >= s; i--) {
+      if (m5[i].close < m5[i].open) { o = i; break; }
+    }
+    if (o < 0) { fail(4, "NO_ORDER_BLOCK"); continue; }
+
+    const zone = {
+      time: m5[o].openTime,
+      low: Math.min(...m5.slice(s, o + 1).map((bar) => bar.low)),
+      high: m5[o].high
+    };
+
+    if (m5.slice(b + 1).some((bar) => bar.close < zone.low)) {
+      fail(4, "ZONE_BROKEN");
+      continue;
+    }
+
+    // Retest: BOS ke baad price zone mein wapas aaye (pehli baar).
+    const after = m1.filter((bar) => bar.openTime >= m5[b].openTime + 300000);
+    const touch = after.findIndex((bar) => bar.low <= zone.high);
+    if (touch < 0) { fail(5, "WAITING_FOR_RETEST"); continue; }
+    if (after.length - touch > 15) { fail(5, "RETEST_OLD"); continue; }
+
+    // CISD: retest ke girte candles ke open ke upar fresh close.
+    const last = after.length - 1;
+    let low = touch;
+    for (let i = touch; i < last; i++) {
+      if (after[i].low < after[low].low) low = i;
+    }
+    let run = low;
+    while (run >= 0 && after[run].close >= after[run].open) run--;
+    while (run > 0 && after[run - 1].close < after[run - 1].open) run--;
+
+    const now = after[last];
+    const level = run >= 0 ? after[run].open : null;
+    const confirmed = level !== null && last > low &&
+      now.close > level && after[last - 1].close <= level;
+
+    if (!confirmed) { fail(6, "WAITING_FOR_CISD"); continue; }
+    if (now.close > zone.high + atr) { fail(6, "PRICE_TOO_FAR"); continue; }
+
+    const entry = quote.ask;
+    const stop = zone.low - atr * 0.1;
+    const risk = entry - stop;
+
+    if (risk <= spread * 3 || risk > atr * 3) { fail(7, "BAD_STOP_SIZE"); continue; }
+
+    // Target: upar ki bachi hui liquidity (purane swing high).
+    const untouched = (bars, list) => list.filter((p) =>
+      !bars.slice(p.index + 1).some((bar) => bar.high > p.price)
+    ).map((p) => p.price);
+
+    const liquidity = [
+      ...untouched(m5, swings.highs),
+      ...untouched(h1, findSwings(h1).highs)
+    ].filter((price) => price - entry >= risk * SMC_MIN_RR).sort((x, y) => x - y)[0];
+
+    if (liquidity === undefined) { fail(7, "NO_TARGET_3R"); continue; }
+
+    const fvg = m5.slice(s, b + 1).some(
+      (bar, i, leg) => i >= 2 && bar.low > leg[i - 2].high
+    );
+    const strong = bodyRatio(m5[b]) >= 0.7;
+    const score = 90 + (fvg ? 5 : 0) + (strong ? 5 : 0);
+
+    return {
+      stage: 8,
+      entry,
+      stop,
+      risk,
+      target1: entry + risk * 2,
+      target2: Math.min(liquidity, entry + risk * SMC_MAX_RR),
+      atr,
+      score,
+      fvg,
+      zone,
+      sweptPrice: swept.price,
+      bosPrice: ref.price,
+      cisdPrice: level
+    };
+  }
+
+  return best;
+}
+
+async function analyzeSmcMarket(env, symbol, quote) {
+  const m5 = await getCandles(symbol, "5m", 200, env);
+  const m15 = await getCandles(symbol, "15m", 400, env);
+  const m1 = (await readCandleArchive(env, symbol)).slice(-240);
+  const h1 = toHourly(m15);
+
+  if (h1.length < 30 || m5.length < 60 || m1.length < 30) {
+    return { status: "NO_TRADE", reason: "SMC_NOT_ENOUGH_DATA" };
+  }
+
+  const age = (bar, minutes) => Date.now() - (bar.openTime + minutes * 60000);
+  if (age(m1[m1.length - 1], 1) > 120000 || age(m5[m5.length - 1], 5) > 300000) {
+    return { status: "NO_TRADE", reason: "SMC_CANDLE_STALE" };
+  }
+
+  if (!validateQuoteFreshness(quote).valid) {
+    return { status: "NO_TRADE", reason: "STALE_QUOTE" };
+  }
+
+  const long = detectLongSetup(h1, m5, m1, quote);
+  const short = detectLongSetup(
+    flipBars(h1), flipBars(m5), flipBars(m1),
+    { bid: -quote.ask, ask: -quote.bid }
+  );
+  const isBuy = long.stage >= short.stage;
+  const found = isBuy ? long : short;
+
+  if (found.stage < 8 || found.score < SMC_MIN_SCORE) {
+    return { status: "NO_TRADE", reason: found.reason };
+  }
+
+  const sign = isBuy ? 1 : -1;
+  const spread = quote.ask - quote.bid;
+  // SELL ka SL ask par lagta hai, isliye spread jodte hain.
+  const extra = isBuy ? 0 : spread;
+  const risk = found.risk + extra;
+
+  return {
+    status: "SIGNAL",
+    setup: {
+      strategy: "SMC",
+      id: crypto.randomUUID(),
+      symbol,
+      direction: isBuy ? "BUY" : "SELL",
+      grade: found.score === 100 ? "STRONG" : "GOOD",
+      score: found.score,
+      entry: found.entry * sign,
+      stopLoss: found.stop * sign + extra,
+      target1: found.entry * sign + sign * risk * 2,
+      target2: found.target2 * sign,
+      riskDistance: risk,
+      atr: found.atr,
+      spread,
+      zoneLow: Math.min(found.zone.low * sign, found.zone.high * sign),
+      zoneHigh: Math.max(found.zone.low * sign, found.zone.high * sign),
+      zoneTime: found.zone.time,
+      sweptPrice: found.sweptPrice * sign,
+      bosPrice: found.bosPrice * sign,
+      cisdPrice: found.cisdPrice * sign,
+      fvg: found.fvg,
+      maxAgeMinutes: SMC_MAX_AGE_MINUTES,
+      status: "ACTIVE",
+      tp1Hit: false,
+      alertStatus: "PENDING",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      closedAt: null,
+      result: null,
+      exitPrice: null
+    }
+  };
+}
+
+function formatSmcAlert(setup) {
+  const buy = setup.direction === "BUY";
+  const rr = Math.abs(setup.target2 - setup.entry) / setup.riskDistance;
+
+  return [
+    "<b>SETUP B (SMC)</b>   |   <code>PAPER</code>",
+    `${buy ? "🟢" : "🔴"} <b>${setup.direction} — ${setup.symbol}</b>`,
+    "",
+    `Entry:     <code>${formatPrice(setup.entry)}</code>`,
+    `Stop Loss: <code>${formatPrice(setup.stopLoss)}</code>`,
+    `Target 1:  <code>${formatPrice(setup.target1)}</code> (2R)`,
+    `Target 2:  <code>${formatPrice(setup.target2)}</code> (${rr.toFixed(1)}R)`,
+    `Score:     <b>${setup.score}/100 (${setup.grade})</b>`,
+    "",
+    `1H trend: ${buy ? "UP" : "DOWN"}`,
+    `Liquidity sweep: ${formatPrice(setup.sweptPrice)}`,
+    `5m BOS: ${formatPrice(setup.bosPrice)}`,
+    `Order Block: ${formatPrice(setup.zoneLow)} - ${formatPrice(setup.zoneHigh)}`,
+    `FVG: ${setup.fvg ? "Yes" : "No"}`,
+    `1m CISD: ${formatPrice(setup.cisdPrice)}`,
+    "",
+    `🕒 ${setup.createdAt}`
+  ].join("\n");
+}
+
+async function processSmcMarket(env, symbol, quote) {
+  const tag = { symbol, strategy: "SMC" };
+
+  try {
+    const active = await getActiveSetup(env, symbol, "SMC");
+
+    if (active) {
+      return { ...tag, ...(await monitorActiveSetup(env, active, quote)) };
+    }
+
+    if (!smcEnabled(env, "SMC")) return { ...tag, status: "OFF" };
+
+    const blockReason = !inSession(env, symbol)
+      ? "OUTSIDE_SESSION"
+      : await getBlockReason(env, symbol, "SMC");
+
+    if (blockReason) return { ...tag, status: "NO_TRADE", reason: blockReason };
+
+    const signal = await analyzeSmcMarket(env, symbol, quote);
+    if (signal.status !== "SIGNAL") return { ...tag, ...signal };
+
+    const zoneKey = `SMC:${signal.setup.direction}:${signal.setup.zoneTime}`;
+    if (await hasDuplicateSignal(env, symbol, zoneKey)) {
+      return { ...tag, status: "DUPLICATE_BLOCKED" };
+    }
+
+    await saveActiveSetup(env, signal.setup);
+    await saveDuplicateSignal(env, symbol, zoneKey);
+    await recoverPendingSignalAlert(env, signal.setup);
+
+    return { ...tag, status: "NEW_SMC_SETUP", direction: signal.setup.direction };
+  } catch (error) {
+    return { ...tag, status: "ERROR", error: error.message };
+  }
+}
+
+async function monitorActiveSetup(env, activeSetup, quote) {
+  if (activeSetup.alertStatus === "PENDING") {
+    await recoverPendingSignalAlert(env, activeSetup);
+    activeSetup.alertStatus = "QUEUED";
+  }
+
+  const outcome = await checkPaperSetup(env, activeSetup, quote);
+  const label = activeSetup.strategy === "SMC" ? "<b>[SETUP B]</b>\n" : "";
+
+  if (outcome.tp1Now) {
+    await enqueueTelegram(env, label + formatOutcomeAlert(outcome.setup, "TP1"),
+      `outcome-${outcome.setup.id}-1`);
+  }
+
+  if (outcome.action === "CLOSED") {
+    await enqueueTelegram(env, label + formatOutcomeAlert(outcome.setup, "CLOSED"),
+      `outcome-${outcome.setup.id}-2`);
+  }
+
+  return {
+    status: "ACTIVE_SETUP_MONITORED",
+    action: outcome.action,
+    reason: outcome.reason || null
+  };
+}
+
+function strategyStats(history, strategy) {
+  const items = history.filter((item) =>
+    (item.strategy || "A") === strategy && Number.isFinite(item.rMultiple)
+  );
+  let equity = 0, peak = 0, drawdown = 0, wins = 0;
+
+  for (const item of [...items].reverse()) {
+    equity += item.rMultiple;
+    if (item.rMultiple > 0) wins++;
+    peak = Math.max(peak, equity);
+    drawdown = Math.max(drawdown, peak - equity);
+  }
+
+  return [
+    strategy === "A" ? "A (trend)" : "B (SMC)",
+    items.length,
+    items.length ? `${(wins / items.length * 100).toFixed(0)}%` : "-",
+    equity.toFixed(2),
+    drawdown.toFixed(2)
+  ];
 }
 
 // ============================================
@@ -1983,36 +2397,10 @@ async function processPremiumMarket(env, symbol, quote) {
     const activeSetup = await getActiveSetup(env, symbol);
 
     if (activeSetup) {
-      // Recover a signal alert if the previous queue write failed.
-      if (activeSetup.alertStatus === "PENDING") {
-        await recoverPendingSignalAlert(env, activeSetup);
-      }
-
-      const outcome = await checkPaperSetup(env, activeSetup, quote);
-
-      if (outcome.tp1Now) {
-        await enqueueTelegram(
-          env,
-          formatOutcomeAlert(outcome.setup, "TP1"),
-          `outcome-${outcome.setup.id}-1`
-        );
-      }
-
-      if (outcome.action === "CLOSED") {
-        await enqueueTelegram(
-          env,
-          formatOutcomeAlert(outcome.setup, "CLOSED"),
-          `outcome-${outcome.setup.id}-2`
-        );
-      }
-
-      return {
-        symbol,
-        status: "ACTIVE_SETUP_MONITORED",
-        action: outcome.action,
-        reason: outcome.reason || null
-      };
+      return { symbol, ...(await monitorActiveSetup(env, activeSetup, quote)) };
     }
+
+    if (!smcEnabled(env, "A")) return { symbol, status: "OFF" };
 
     const blockReason = !inSession(env, symbol)
       ? "OUTSIDE_SESSION"
@@ -2090,6 +2478,7 @@ async function runPremiumScan(env) {
   let quoteError = null;
 
   const initialQueue = await flushTelegramQueue(env);
+  env.activeCache = await env.TRADING_STORAGE.getPrefix(ACTIVE_SETUP_PREFIX);
 
   // Refresh M1 archive for every market.
   const archiveResults = [];
@@ -2127,9 +2516,8 @@ async function runPremiumScan(env) {
         continue;
       }
 
-      results.push(
-        await processPremiumMarket(env, symbol, quote)
-      );
+      results.push(await processPremiumMarket(env, symbol, quote));
+      results.push(await processSmcMarket(env, symbol, quote));
     }
   }
 
@@ -2141,7 +2529,7 @@ async function runPremiumScan(env) {
     trading: "DISABLED",
     startedAt,
     completedAt: new Date().toISOString(),
-    marketsChecked: results.length,
+    marketsChecked: quoteError ? 0 : MARKETS.length,
     quoteError,
     candleArchive: archiveResults,
     results,
