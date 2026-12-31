@@ -1994,7 +1994,7 @@ async function dashboardPage(env) {
 <h2>Paper Dashboard</h2>
 <p>Signals A: <b>${block || "ON"}</b> | B: <b>${blockB || "ON"}</b><br>Last scan: ${scan.completedAt || scan.time || "-"}</p>
 <p>Trades: ${summary.totalClosed} | Win rate: ${summary.winRate}% | Total: ${summary.totalR}R | Max drawdown: ${drawdown.toFixed(2)}R</p>
-<h3>A vs B (sirf R wale naye trades)</h3>${table(["Setup", "Trades", "Win", "R", "Drawdown"], [strategyStats(history, "A"), strategyStats(history, "SMC")])}
+<h3>A vs B (sirf R wale naye trades)</h3>${table(["Setup", "Trades", "Win", "R", "Drawdown"], [strategyStats(history, "SMC"), strategyStats(history, "A")])}
 <h3>Market wise</h3>${table(["Market", "Trades", "R"], byMarket)}
 <h3>Active</h3>${table(["Market", "Side", "Entry"], active.map((s) => [`${s.symbol} ${s.strategy || "A"}`, s.direction, formatPrice(s.entry)]))}
 <h3>Last 20</h3>${table(["Market", "Side", "Result", "R"], history.slice(0, 20).map((s) => [`${s.symbol} ${s.strategy || "A"}`, s.direction, s.result, s.rMultiple ?? "-"]))}`;
@@ -2014,7 +2014,7 @@ async function dashboardPage(env) {
 // ============================================
 
 const SMC_MIN_SCORE = 90;
-const SMC_MIN_RR = 3;
+const SMC_MIN_RR = 2.5;
 const SMC_MAX_RR = 6;
 const SMC_MAX_AGE_MINUTES = 480;
 
@@ -2106,7 +2106,7 @@ function detectLongSetup(h1, m5, m1, quote) {
     if (stage > best.stage) best = { stage, reason };
   };
 
-  for (let s = m5.length - 2; s >= Math.max(5, m5.length - 48); s--) {
+  for (let s = m5.length - 2; s >= Math.max(5, m5.length - 72); s--) {
     const swept = swings.lows.filter((p) => p.index + 2 < s).pop();
     if (!swept || !(m5[s].low < swept.price && m5[s].close > swept.price)) continue;
     if (m5.slice(swept.index + 1, s).some((bar) => bar.close < swept.price)) continue;
@@ -2116,7 +2116,7 @@ function detectLongSetup(h1, m5, m1, quote) {
     if (!ref) continue;
 
     let b = -1;
-    for (let i = s + 1; i <= Math.min(s + 12, m5.length - 1); i++) {
+    for (let i = s + 1; i <= Math.min(s + 18, m5.length - 1); i++) {
       if (m5[i].close > ref.price && bodyRatio(m5[i]) >= 0.5) { b = i; break; }
     }
     if (b < 0) { fail(3, "NO_BOS"); continue; }
@@ -2142,7 +2142,7 @@ function detectLongSetup(h1, m5, m1, quote) {
     const after = m1.filter((bar) => bar.openTime >= m5[b].openTime + 300000);
     const touch = after.findIndex((bar) => bar.low <= zone.high);
     if (touch < 0) { fail(5, "WAITING_FOR_RETEST"); continue; }
-    if (after.length - touch > 15) { fail(5, "RETEST_OLD"); continue; }
+    if (after.length - touch > 30) { fail(5, "RETEST_OLD"); continue; }
 
     // CISD: retest ke girte candles ke open ke upar fresh close.
     const last = after.length - 1;
@@ -2160,13 +2160,13 @@ function detectLongSetup(h1, m5, m1, quote) {
       now.close > level && after[last - 1].close <= level;
 
     if (!confirmed) { fail(6, "WAITING_FOR_CISD"); continue; }
-    if (now.close > zone.high + atr) { fail(6, "PRICE_TOO_FAR"); continue; }
+    if (now.close > zone.high + atr * 1.5) { fail(6, "PRICE_TOO_FAR"); continue; }
 
     const entry = quote.ask;
     const stop = zone.low - atr * 0.1;
     const risk = entry - stop;
 
-    if (risk <= spread * 3 || risk > atr * 3) { fail(7, "BAD_STOP_SIZE"); continue; }
+    if (risk <= spread * 3 || risk > atr * 4) { fail(7, "BAD_STOP_SIZE"); continue; }
 
     // Target: upar ki bachi hui liquidity (purane swing high).
     const untouched = (bars, list) => list.filter((p) =>
@@ -2178,7 +2178,7 @@ function detectLongSetup(h1, m5, m1, quote) {
       ...untouched(h1, findSwings(h1).highs)
     ].filter((price) => price - entry >= risk * SMC_MIN_RR).sort((x, y) => x - y)[0];
 
-    if (liquidity === undefined) { fail(7, "NO_TARGET_3R"); continue; }
+    if (liquidity === undefined) { fail(7, "NO_TARGET_2_5R"); continue; }
 
     const fvg = m5.slice(s, b + 1).some(
       (bar, i, leg) => i >= 2 && bar.low > leg[i - 2].high
@@ -2284,7 +2284,7 @@ function formatSmcAlert(setup) {
   const rr = Math.abs(setup.target2 - setup.entry) / setup.riskDistance;
 
   return [
-    "<b>SETUP B (SMC)</b>   |   <code>PAPER</code>",
+    "⭐ <b>MAIN SETUP B (SMC)</b>   |   <code>PAPER</code>",
     `${buy ? "🟢" : "🔴"} <b>${setup.direction} — ${setup.symbol}</b>`,
     "",
     `Entry:     <code>${formatPrice(setup.entry)}</code>`,
@@ -2316,7 +2316,8 @@ async function processSmcMarket(env, symbol, quote) {
 
     if (!smcEnabled(env, "SMC")) return { ...tag, status: "OFF" };
 
-    const blockReason = !inSession(env, symbol)
+    // B har ghante chalta hai. SMC_SESSION = "on" se time filter lagega.
+    const blockReason = env.SMC_SESSION === "on" && !inSession(env, symbol)
       ? "OUTSIDE_SESSION"
       : await getBlockReason(env, symbol, "SMC");
 
@@ -2380,7 +2381,7 @@ function strategyStats(history, strategy) {
   }
 
   return [
-    strategy === "A" ? "A (trend)" : "B (SMC)",
+    strategy === "A" ? "A (trend)" : "B (SMC, main)",
     items.length,
     items.length ? `${(wins / items.length * 100).toFixed(0)}%` : "-",
     equity.toFixed(2),
@@ -2516,8 +2517,8 @@ async function runPremiumScan(env) {
         continue;
       }
 
-      results.push(await processPremiumMarket(env, symbol, quote));
       results.push(await processSmcMarket(env, symbol, quote));
+      results.push(await processPremiumMarket(env, symbol, quote));
     }
   }
 
